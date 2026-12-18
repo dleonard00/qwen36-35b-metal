@@ -1,0 +1,3398 @@
+#pragma once
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <sys/sysctl.h>
+#include <thread>
+#include <vector>
+
+#include "arena.hpp"
+#include "metal_bridge.h"
+#include "weights.hpp"
+
+namespace qwen36 {
+
+using ergo::MetalArena;
+using ergo::Slice;
+
+struct SamplingParams {
+    float temperature = 0.0f;
+    int32_t top_k = 0;
+    float top_p = 1.0f;
+    uint64_t rng_state = 0x9E3779B97F4A7C15ull;
+
+    double rand01() {
+        uint64_t x = rng_state;
+        if (x == 0) x = 0x9E3779B97F4A7C15ull;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        rng_state = x;
+        return (double)((x * 2685821657736338717ull) >> 11) * (1.0 / 9007199254740992.0);
+    }
+};
+
+struct FilteredDist {
+    std::vector<std::pair<int32_t, float>> items;
+};
+
+struct SlotMeta {
+    uint32_t pos = 0;
+    uint32_t mtp_pos = 0;
+    uint32_t df_len = 0;
+    uint32_t df_start = 0;
+    uint32_t gdn_buf = 0;
+    uint32_t pending_gdn_commit = 0;
+    uint32_t pending_gdn_row_off = 0;
+    bool     pending_gdn_use_map = false;
+    uint32_t pending_gdn_map_lo = 0;
+    uint32_t pending_gdn_map_hi = 0;
+    uint32_t pending_fa_copy_cnt = 0;
+    uint32_t pending_fa_src_pos = 0;
+    uint32_t pending_fa_dst_pos = 0;
+    uint32_t pending_df_row_off = 0;
+    uint32_t pending_df_pos = 0;
+    uint32_t pending_df_cnt = 0;
+    bool     pending_df_use_map = false;
+    uint32_t pending_df_rows[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t pending_mtp_cnt = 0;
+    int32_t  pending_mtp_toks[4] = {0, 0, 0, 0};
+    uint32_t pending_mtp_pos[4] = {0, 0, 0, 0};
+    int32_t  last_tok = 0;
+    bool     active = false;
+    bool     mtp_primed = false;
+    SamplingParams sp;
+    std::vector<int32_t> prompt_tokens;
+};
+
+struct PrefixSnapshot {
+    std::vector<int32_t> tokens;
+    uint32_t pos = 0;
+    uint32_t mtp_pos = 0;
+    uint32_t df_len = 0;
+    uint32_t df_start = 0;
+    bool     mtp_primed = false;
+    uint64_t lru_tick = 0;
+    MMBuffer* gpu_buf = nullptr;
+    size_t   off_fa_k[Qwen36Config::NUM_FA_LAYERS] = {};
+    size_t   off_fa_v[Qwen36Config::NUM_FA_LAYERS] = {};
+    size_t   off_mtp_k = 0, off_mtp_v = 0;
+    size_t   off_gdn_conv[Qwen36Config::NUM_GDN_LAYERS] = {};
+    size_t   off_gdn_ssm[Qwen36Config::NUM_GDN_LAYERS] = {};
+    size_t   off_df_k[Qwen36Config::DF_LAYERS] = {};
+    size_t   off_df_v[Qwen36Config::DF_LAYERS] = {};
+    size_t   off_h_last = 0;
+    std::vector<float>   last_logits;
+    int32_t              first_argmax = 0;
+};
+
+struct SpecStats {
+    uint64_t cycles = 0;
+    uint64_t proposed = 0;
+    uint64_t accepted = 0;
+    uint64_t emitted = 0;
+};
+
+class Qwen36Engine {
+public:
+    static constexpr uint32_t MAX_SLOTS        = 4;
+    static constexpr uint32_t MAX_CHUNK        = 4096;
+    static constexpr uint32_t MAX_VERIFY_B     = 32; // up to 4 streams * 8 DFlash2 block!
+    static constexpr uint32_t DF_RING          = 2048;
+    static constexpr uint32_t DF_PF_WIN        = 512;
+    static constexpr uint32_t ARGMAX_BLOCKS    = 256;
+    static constexpr size_t   MAX_PREFIX_SNAPS = 4;
+
+    MMContext* ctx_ = nullptr;
+    MMArgTable* at_ = nullptr;
+    std::unique_ptr<MetalArena> w_arena_;
+    std::unique_ptr<MetalArena> s_arena_;
+    Qwen36Weights W_;
+    uint32_t max_ctx_ = 32768;
+    uint32_t mtp_k_ = 2;
+    uint32_t nax_m8_min_ = 5;
+    uint32_t sk_nmax_ = 2048;
+    uint32_t sk_val_ = 4;
+    uint32_t q4_sk_ = 4;
+    uint32_t draft_v_head_ = 65536;
+    uint32_t df_prune_v_ = 151680;
+    uint32_t c4_verify_b_ = 8;
+    uint32_t c4_mtp_k_ = 0;
+    float    dflash_tau_ = 0.60f;
+    bool     use_mtp_ = true;
+    bool     use_dflash_ = true;
+
+    // Move 37 R3: Unbiased Martingale / Wald-Identity Bayes-Optimal Verify Pruner (hardware auto-scaling!)
+    // Mode: 0 = off (tau cutoff), 1 = always, 2 = stochastic-only (T>0 uses Simpson+Bayes, T=0 uses tau)
+    int      bayes_prune_mode_ = 1;
+    int      c4_bayes_prune_   = 1;
+    int      max_tree_br_      = 1;    // 1 = linear Bayes (optimal on 256-expert MoE + 6/6 exact parity), 2 = 2-branch tree
+    double   tree_pen_ms_      = 0.80; // MoE extra-expert tree penalty (ms)
+    bool     t_ver_cal_      = false;
+    double   t_df_ema_       = 1.82;
+    double   t_rb_ema_       = 0.55;
+    double   t_ver_ema_[9]   = {0.0, 4.88, 6.32, 7.11, 8.10, 9.30, 9.85, 10.40, 10.86};
+    double   cal_alpha_g_    = 1.00;
+    double   cal_alpha_s_    = 1.00;
+    bool     t_ver_b_cal_[5] = {false, false, false, false, false};
+    double   t_df_b_ema_[5]  = {0.0, 1.82, 2.15, 2.42, 2.69};
+    double   t_ver_b_ema_[5][9] = {};
+
+    SlotMeta slots_[MAX_SLOTS];
+    std::vector<PrefixSnapshot> prefix_cache_;
+    uint64_t prefix_lru_ = 0;
+    SpecStats spec_stats_;
+
+    // Pipelines
+    MMPipeline* p_first_touch     = nullptr;
+    MMPipeline* p_embed_mlx4      = nullptr;
+    MMPipeline* p_rms_norm        = nullptr;
+    MMPipeline* p_gemv_mlx4       = nullptr;
+    MMPipeline* p_gemv_mlx4_2r    = nullptr;
+    MMPipeline* p_gemv_mlx4_b1    = nullptr;
+    MMPipeline* p_gemv_mlx8       = nullptr;
+    MMPipeline* p_gemm_mlx4_m8    = nullptr;
+    MMPipeline* p_gemm_mlx4_m32   = nullptr;
+    MMPipeline* p_gemm_mlx4_m128  = nullptr;
+    MMPipeline* p_gemm_mlx4_bn32_m8  = nullptr;
+    MMPipeline* p_gemm_mlx4_bn32_m16 = nullptr;
+    MMPipeline* p_gemm_mlx4_bn32_m32 = nullptr;
+    MMPipeline* p_gemm_mlx4_sk_m8    = nullptr;
+    MMPipeline* p_gemm_mlx4_sk_m16   = nullptr;
+    MMPipeline* p_gemm_mlx4_sk_m32   = nullptr;
+    MMPipeline* p_splitk_reduce      = nullptr;
+    MMPipeline* p_gemm_mlx8_m32   = nullptr;
+    MMPipeline* p_gdn_conv        = nullptr;
+    MMPipeline* p_gdn_conv_pf     = nullptr;
+    MMPipeline* p_gdn_conv_tail   = nullptr;
+    MMPipeline* p_gdn_gb          = nullptr;
+    MMPipeline* p_gdn_rec         = nullptr;
+    MMPipeline* p_gdn_rec_4dv     = nullptr;
+    MMPipeline* p_gdn_save_x      = nullptr;
+    MMPipeline* p_gdn_conv_commit = nullptr;
+    MMPipeline* p_gdn_ng          = nullptr;
+    MMPipeline* p_fa_prep         = nullptr;
+    MMPipeline* p_fa_dec          = nullptr;
+    MMPipeline* p_fa_pf_nax       = nullptr;
+    MMPipeline* p_moe_router      = nullptr;
+    MMPipeline* p_moe_router_dedup= nullptr;
+    MMPipeline* p_moe_up_b1       = nullptr;
+    MMPipeline* p_moe_dn_b1       = nullptr;
+    MMPipeline* p_moe_dedup_build = nullptr;
+    MMPipeline* p_moe_up_dedup    = nullptr;
+    MMPipeline* p_moe_dn_dedup    = nullptr;
+    MMPipeline* p_moe_comb_sh     = nullptr;
+    MMPipeline* p_moe_pf_sort     = nullptr;
+    MMPipeline* p_moe_pf_gather   = nullptr;
+    MMPipeline* p_moe_pf_up_nax   = nullptr;
+    MMPipeline* p_moe_pf_dn_nax   = nullptr;
+    MMPipeline* p_moe_pf_combine  = nullptr;
+    MMPipeline* p_mtp_norm_cat    = nullptr;
+    MMPipeline* p_argmax_s1       = nullptr;
+    MMPipeline* p_argmax_s2       = nullptr;
+    MMPipeline* p_draft_lm        = nullptr;
+    MMPipeline* p_draft_arg2      = nullptr;
+    // DFlash2 pipelines
+    MMPipeline* p_bf16_mb         = nullptr;
+    MMPipeline* p_bf16_nax_m32    = nullptr;
+    MMPipeline* p_q4_mb           = nullptr;
+    MMPipeline* p_q4_gu_mb        = nullptr;
+    MMPipeline* p_q4_nax_m8       = nullptr;
+    MMPipeline* p_q4_nax_m16      = nullptr;
+    MMPipeline* p_q4_nax_m32      = nullptr;
+    MMPipeline* p_q4_nax_sk_m8    = nullptr;
+    MMPipeline* p_q4_nax_sk_m16   = nullptr;
+    MMPipeline* p_q4_nax_sk_m32   = nullptr;
+    MMPipeline* p_silu_split_gu   = nullptr;
+    MMPipeline* p_df_qkv_prep     = nullptr;
+    MMPipeline* p_df_concat8_gath = nullptr;
+    MMPipeline* p_df_k_scatter    = nullptr;
+    MMPipeline* p_df_v_scatter    = nullptr;
+    MMPipeline* p_topk16_s1       = nullptr;
+    MMPipeline* p_topk16_s2       = nullptr;
+    MMPipeline* p_df_concat8      = nullptr;
+    MMPipeline* p_df_conv_prep    = nullptr;
+    MMPipeline* p_df_conv_fin     = nullptr;
+    MMPipeline* p_df_qk_prep      = nullptr;
+    MMPipeline* p_df_v_ring       = nullptr;
+    MMPipeline* p_df_sdpa         = nullptr;
+    MMPipeline* p_df_qk_batch     = nullptr;
+    MMPipeline* p_df_sdpa_batch   = nullptr;
+    MMPipeline* p_df_gather_pred  = nullptr;
+    MMPipeline* p_silu_pair       = nullptr;
+
+    MMPipeline* p_draft_lm_nax_m8 = nullptr;
+    MMPipeline* p_draft_lm_nax_m32= nullptr;
+    MMPipeline* p_draft_arg2_batch= nullptr;
+
+    // Persistent KV & GDN State
+    Slice kv_fa_k[Qwen36Config::NUM_FA_LAYERS];
+    Slice kv_fa_v[Qwen36Config::NUM_FA_LAYERS];
+    Slice kv_mtp_k, kv_mtp_v;
+    Slice gdn_conv[Qwen36Config::NUM_GDN_LAYERS];
+    Slice gdn_ssm[Qwen36Config::NUM_GDN_LAYERS];
+    Slice slot_h_last[MAX_SLOTS];
+    Slice slot_mtp_ref_h[MAX_SLOTS];
+    Slice df_k_ring[Qwen36Config::DF_LAYERS]; // [MAX_SLOTS, 2048, 8, 128] BF16
+    Slice df_v_ring[Qwen36Config::DF_LAYERS]; // [MAX_SLOTS, 2048, 8, 128] BF16
+
+    // Per-layer verify replay buffers (MAX_VERIFY_B = 32!)
+    Slice ver_gdn_x[Qwen36Config::NUM_GDN_LAYERS];
+    Slice ver_gdn_q[Qwen36Config::NUM_GDN_LAYERS];
+    Slice ver_gdn_k[Qwen36Config::NUM_GDN_LAYERS];
+    Slice ver_gdn_v[Qwen36Config::NUM_GDN_LAYERS];
+    Slice ver_gdn_gb[Qwen36Config::NUM_GDN_LAYERS];
+
+    // Target scratch
+    Slice sc_tok_ids, sc_slot_ids, sc_pos_ids;
+    Slice sc_h, sc_norm, sc_qkvzba;
+    Slice sc_gdn_q, sc_gdn_k, sc_gdn_v, sc_gdn_gb, sc_gdn_y;
+    Slice sc_attn_out, sc_fa_q, sc_fa_gate;
+    Slice sc_router_raw, sc_sh_gu, sc_sh_act, sc_sh_gate, sc_sh_out;
+    Slice sc_moe_idx, sc_moe_sc, sc_moe_act, sc_moe_y;
+    Slice sc_u_exp, sc_u_cnt, sc_u_rows, sc_u_slots, sc_u_scores, sc_u_num;
+    Slice sc_ind_up, sc_ind_dn;
+    Slice sc_sorted_tok, sc_inv_pos, sc_tile_exp, sc_tile_m0, sc_tile_mc, sc_x_packed;
+    Slice sc_mtp_in4096, sc_mtp_h, sc_mtp_toks;
+    Slice sc_mtp_h_in, sc_mtp_ref_h, sc_mtp_ref_toks, sc_mtp_ref_slots, sc_mtp_ref_pos;
+    Slice sc_mtp_btoks, sc_mtp_bslots, sc_mtp_bpos;
+    Slice sc_logits, sc_blk_val, sc_blk_idx, sc_argmax_out, sc_sk_tmp;
+
+    // DFlash2 scratch
+    Slice sc_df_cap_h[Qwen36Config::DF_NUM_TAPS]; // [MAX_CHUNK, 2048] BF16
+    Slice sc_df_concat;    // [MAX_CHUNK, 16384] BF16
+    Slice sc_df_ctx_proj;  // [MAX_CHUNK, 2048] BF16
+    Slice sc_df_ctx_norm;  // [MAX_CHUNK, 2048] BF16
+    Slice sc_df_ctx_kv;    // [MAX_CHUNK, 1024] BF16
+    Slice sc_df_ctx_v;     // [MAX_CHUNK, 1024] BF16
+    Slice sc_df_ing_src, sc_df_ing_slot, sc_df_ing_pos;
+    Slice sc_df_toks;      // [MAX_VERIFY_B] I32
+    Slice sc_df_res;       // [MAX_VERIFY_B, 2048] BF16
+    Slice sc_df_norm;      // [MAX_VERIFY_B, 2048] BF16
+    Slice sc_df_cproj;     // [MAX_VERIFY_B, 512] BF16
+    Slice sc_df_cout;      // [MAX_VERIFY_B, 2048] BF16
+    Slice sc_df_branch;    // [MAX_VERIFY_B, 2048] BF16
+    Slice sc_df_qkv, sc_df_gu, sc_df_q, sc_df_q_rot, sc_df_k, sc_df_k_rot, sc_df_v, sc_df_aout, sc_df_mlp, sc_df_mlp_u;
+    Slice sc_df_pred_h, sc_df_pos_ids, sc_df_stream_slots, sc_df_ctx_ends, sc_df_ctx_starts;
+    Slice sc_df_logits, sc_df_topk_pv, sc_df_topk_pi, sc_df_topk_val, sc_df_topk_id, sc_df_sel_h;
+
+    ~Qwen36Engine() { destroy(); }
+
+    void destroy() {
+        if (!ctx_) return;
+        for (auto& sn : prefix_cache_) {
+            if (sn.gpu_buf) { mm_buf_free(ctx_, sn.gpu_buf); sn.gpu_buf = nullptr; }
+        }
+        prefix_cache_.clear();
+        mm_residency_release(ctx_);
+        s_arena_.reset();
+        w_arena_.reset();
+        auto dp = [&](MMPipeline*& p) { if (p) { mm_pipeline_destroy(p); p = nullptr; } };
+        dp(p_first_touch); dp(p_embed_mlx4); dp(p_rms_norm);
+        dp(p_gemv_mlx4); dp(p_gemv_mlx4_2r); dp(p_gemv_mlx4_b1); dp(p_gemv_mlx8);
+        dp(p_gemm_mlx4_m8); dp(p_gemm_mlx4_m32); dp(p_gemm_mlx4_m128);
+        dp(p_gemm_mlx4_bn32_m8); dp(p_gemm_mlx4_bn32_m16); dp(p_gemm_mlx4_bn32_m32);
+        dp(p_gemm_mlx4_sk_m8); dp(p_gemm_mlx4_sk_m16); dp(p_gemm_mlx4_sk_m32); dp(p_splitk_reduce);
+        dp(p_gemm_mlx8_m32);
+        dp(p_gdn_conv); dp(p_gdn_conv_pf); dp(p_gdn_conv_tail); dp(p_gdn_gb); dp(p_gdn_rec); dp(p_gdn_rec_4dv); dp(p_gdn_save_x); dp(p_gdn_conv_commit); dp(p_gdn_ng);
+        dp(p_fa_prep); dp(p_fa_dec); dp(p_fa_pf_nax);
+        dp(p_moe_router); dp(p_moe_router_dedup); dp(p_moe_up_b1); dp(p_moe_dn_b1);
+        dp(p_moe_dedup_build); dp(p_moe_up_dedup); dp(p_moe_dn_dedup); dp(p_moe_comb_sh);
+        dp(p_moe_pf_sort); dp(p_moe_pf_gather); dp(p_moe_pf_up_nax); dp(p_moe_pf_dn_nax); dp(p_moe_pf_combine);
+        dp(p_mtp_norm_cat); dp(p_argmax_s1); dp(p_argmax_s2); dp(p_draft_lm); dp(p_draft_arg2);
+        dp(p_bf16_mb); dp(p_bf16_nax_m32); dp(p_q4_mb); dp(p_q4_gu_mb); dp(p_q4_nax_m8); dp(p_q4_nax_m16); dp(p_q4_nax_m32); dp(p_q4_nax_sk_m8); dp(p_q4_nax_sk_m16); dp(p_q4_nax_sk_m32); dp(p_silu_split_gu); dp(p_df_qkv_prep); dp(p_df_concat8_gath); dp(p_df_k_scatter); dp(p_df_v_scatter);
+        dp(p_topk16_s1); dp(p_topk16_s2); dp(p_df_concat8); dp(p_df_conv_prep); dp(p_df_conv_fin);
+        dp(p_df_qk_prep); dp(p_df_v_ring); dp(p_df_sdpa); dp(p_df_qk_batch); dp(p_df_sdpa_batch); dp(p_df_gather_pred); dp(p_silu_pair); dp(p_draft_lm_nax_m8); dp(p_draft_lm_nax_m32); dp(p_draft_arg2_batch);
+        if (at_) { mm_argtable_destroy(at_); at_ = nullptr; }
+        mm_destroy(ctx_);
+        ctx_ = nullptr;
+    }
+
+    bool init(const std::string& model_dir, const std::string& shader_path,
+              const std::string& dflash_dir = "", uint32_t max_ctx = 32768) {
+        mm_set_qos_interactive();
+        max_ctx_ = max_ctx;
+        if (const char* env_k = std::getenv("QWEN36_MTP_K")) {
+            int k = std::atoi(env_k);
+            if (k <= 0) { use_mtp_ = false; mtp_k_ = 0; }
+            else { use_mtp_ = true; mtp_k_ = std::min<uint32_t>((uint32_t)k, 7u); }
+        }
+        // Auto-detect Apple Ultra (80-core) vs Max/Pro (<=40-core): SK=8 saturates 80 cores on N<=2048 & SK=4 covers N=4096
+        {
+            char brand[128] = {};
+            size_t blen = sizeof(brand);
+            if (sysctlbyname("machdep.cpu.brand_string", brand, &blen, nullptr, 0) == 0 && std::strstr(brand, "Ultra")) {
+                sk_nmax_ = 4096u;
+                sk_val_ = 8u;
+                q4_sk_ = 8u;
+                bayes_prune_mode_ = 2;
+            }
+        }
+        if (const char* e = std::getenv("QWEN36_NAX_M8_MIN")) nax_m8_min_ = (uint32_t)std::atoi(e);
+        if (const char* e = std::getenv("QWEN36_SK_NMAX")) sk_nmax_ = (uint32_t)std::atoi(e);
+        if (const char* e = std::getenv("QWEN36_SK_VAL")) sk_val_ = std::clamp<uint32_t>((uint32_t)std::atoi(e), 1u, 8u);
+        if (const char* e = std::getenv("QWEN36_Q4_SK")) q4_sk_ = std::clamp<uint32_t>((uint32_t)std::atoi(e), 1u, 8u);
+        if (const char* dv = std::getenv("QWEN36_DRAFT_V")) draft_v_head_ = (uint32_t)std::atoi(dv);
+        if (const char* dt = std::getenv("QWEN36_DFLASH_TAU")) dflash_tau_ = (float)std::atof(dt);
+        if (const char* pv = std::getenv("QWEN36_DF_PRUNE_V")) df_prune_v_ = (uint32_t)std::atoi(pv);
+        if (const char* cb = std::getenv("QWEN36_C4_VERIFY_B")) c4_verify_b_ = (uint32_t)std::atoi(cb);
+        if (const char* cm = std::getenv("QWEN36_C4_MTP_K")) c4_mtp_k_ = (uint32_t)std::atoi(cm);
+        if (const char* bp = std::getenv("QWEN36_BAYES_PRUNE")) bayes_prune_mode_ = std::atoi(bp);
+        if (const char* c4b = std::getenv("QWEN36_C4_BAYES")) c4_bayes_prune_ = std::atoi(c4b);
+        if (const char* tb = std::getenv("QWEN36_MAX_TREE_BR")) max_tree_br_ = std::atoi(tb);
+        if (const char* tp = std::getenv("QWEN36_TREE_PEN_MS")) tree_pen_ms_ = std::atof(tp);
+        for (uint32_t ns = 1; ns <= 4; ++ns) {
+            for (uint32_t bs = 1; bs <= 8; ++bs) {
+                uint32_t bt = ns * bs;
+                // Wave 3 M5 Max measured curve (B=4->7.6, B=8->10.9, B=16->17.7, B=24->23.4, B=32->28.0); auto-scaled on cycle #1!
+                double tv = (bt <= 8u) ? t_ver_ema_[bt] : (10.90 + 0.84 * (double)(bt - 8u) - 0.008 * (double)((bt - 8u) * (bt - 8u)));
+                t_ver_b_ema_[ns][bs] = tv;
+            }
+        }
+        if (const char* dd = std::getenv("QWEN36_DISABLE_DFLASH")) {
+            if (std::atoi(dd) != 0) use_dflash_ = false;
+        }
+
+        ctx_ = mm_init(shader_path.c_str());
+        if (!ctx_) return false;
+        at_ = mm_argtable_create(ctx_, 16);
+        if (!at_) return false;
+
+        auto mk = [&](const char* name) -> MMPipeline* {
+            MMPipeline* p = mm_pipeline_create(ctx_, name);
+            if (!p) fprintf(stderr, "[engine] Failed to create pipeline: %s\n", name);
+            return p;
+        };
+        p_first_touch     = mk("first_touch_stripe");
+        p_embed_mlx4      = mk("embed_gather_mlx4");
+        p_rms_norm        = mk("rms_norm_bf16");
+        p_gemv_mlx4       = mk("gemv_mlx4_mb");
+        p_gemv_mlx4_2r    = mk("gemv_mlx4_mb_2r");
+        p_gemv_mlx4_b1    = mk("gemv_mlx4_b1_g64");
+        p_gemv_mlx8       = mk("gemv_mlx8_mb");
+        p_gemm_mlx4_m8    = mk("gemm_mlx4_nax_m8");
+        p_gemm_mlx4_m32   = mk("gemm_mlx4_nax_m32");
+        p_gemm_mlx4_m128  = mk("gemm_mlx4_nax_m128");
+        p_gemm_mlx4_bn32_m8  = mk("gemm_mlx4_nax_bn32_m8");
+        p_gemm_mlx4_bn32_m16 = mk("gemm_mlx4_nax_bn32_m16");
+        p_gemm_mlx4_bn32_m32 = mk("gemm_mlx4_nax_bn32_m32");
+        p_gemm_mlx4_sk_m8    = mk("gemm_mlx4_nax_sk_m8");
+        p_gemm_mlx4_sk_m16   = mk("gemm_mlx4_nax_sk_m16");
+        p_gemm_mlx4_sk_m32   = mk("gemm_mlx4_nax_sk_m32");
+        p_splitk_reduce      = mk("splitk_reduce_f32");
+        p_gemm_mlx8_m32   = mk("gemm_mlx8_nax_m32");
+        p_gdn_conv        = mk("gdn_conv_silu_qk_norm");
+        p_gdn_conv_pf     = mk("gdn_conv_silu_qk_norm_pf");
+        p_gdn_conv_tail   = mk("gdn_conv_write_tail");
+        p_gdn_gb          = mk("gdn_precompute_gb");
+        p_gdn_rec         = mk("gdn_recurrence_f32");
+        p_gdn_rec_4dv     = mk("gdn_recurrence_f32_4dv");
+        p_gdn_save_x      = mk("gdn_save_conv_x");
+        p_gdn_conv_commit = mk("gdn_conv_commit_prefix");
+        p_gdn_ng          = mk("gdn_norm_gate");
+        p_fa_prep         = mk("fa_qkv_norm_rope_kv_write");
+        p_fa_dec          = mk("fa_gqa_decode_sdpa_gate");
+        p_fa_pf_nax       = mk("fa_gqa_prefill_nax_gate");
+        p_moe_router      = mk("moe_router_topk_sh_act");
+        p_moe_router_dedup= mk("moe_router_and_dedup");
+        p_moe_up_b1       = mk("moe_up_swiglu_mlx4_b1");
+        p_moe_dn_b1       = mk("moe_dn_combine_mlx4_b1");
+        p_moe_dedup_build = mk("moe_build_dedup");
+        p_moe_up_dedup    = mk("moe_up_swiglu_mlx4_dedup");
+        p_moe_dn_dedup    = mk("moe_dn_mlx4_dedup");
+        p_moe_comb_sh     = mk("moe_combine_shared_mlx4");
+        p_moe_pf_sort     = mk("moe_pf_sort");
+        p_moe_pf_gather   = mk("moe_pf_gather_x");
+        p_moe_pf_up_nax   = mk("moe_pf_up_nax_mlx4");
+        p_moe_pf_dn_nax   = mk("moe_pf_dn_nax_mlx4");
+        p_moe_pf_combine  = mk("moe_pf_combine_res");
+        p_mtp_norm_cat    = mk("mtp_norm_concat_mlx4");
+        p_argmax_s1       = mk("argmax_f32_stage1");
+        p_argmax_s2       = mk("argmax_f32_stage2");
+        p_draft_lm        = mk("draft_lm_head_mlx4_b1");
+        p_draft_arg2      = mk("draft_argmax_stage2");
+        p_bf16_mb         = mk("gemv_bf16_mb");
+        p_bf16_nax_m32    = mk("gemm_bf16_nax_m32");
+        p_q4_mb           = mk("gemv_q4_mb");
+        p_q4_gu_mb        = mk("gemv_q4_gate_up_silu_mb");
+        p_q4_nax_m8       = mk("gemm_q4_nax_m8");
+        p_q4_nax_m16      = mk("gemm_q4_nax_m16");
+        p_q4_nax_m32      = mk("gemm_q4_nax_m32");
+        p_q4_nax_sk_m8    = mk("gemm_q4_nax_sk_m8");
+        p_q4_nax_sk_m16   = mk("gemm_q4_nax_sk_m16");
+        p_q4_nax_sk_m32   = mk("gemm_q4_nax_sk_m32");
+        p_silu_split_gu   = mk("silu_split_gu_bf16");
+        p_df_qkv_prep     = mk("dflash2_qkv_norm_rope");
+        p_df_concat8_gath = mk("dflash_concat8_gather_bf16");
+        p_df_k_scatter    = mk("dflash2_k_norm_rope_scatter");
+        p_df_v_scatter    = mk("dflash2_v_write_ring_scatter");
+        p_topk16_s1       = mk("topk16_f32_stage1");
+        p_topk16_s2       = mk("topk16_f32_stage2");
+        p_df_concat8      = mk("dflash_concat8_bf16");
+        p_df_conv_prep    = mk("dflash2_conv_prepare");
+        p_df_conv_fin     = mk("dflash2_conv_finish_add_norm");
+        p_df_qk_prep      = mk("dflash2_qk_norm_rope");
+        p_df_v_ring       = mk("dflash2_v_write_ring");
+        p_df_sdpa         = mk("dflash2_noncausal_sdpa");
+        p_df_qk_batch     = mk("dflash2_qk_norm_rope_batch");
+        p_df_sdpa_batch   = mk("dflash2_noncausal_sdpa_batch");
+        p_df_gather_pred  = mk("dflash2_gather_pred_rows");
+        p_silu_pair       = mk("silu_pair_bf16");
+
+        p_draft_lm_nax_m8 = mk("draft_lm_nax_m8");
+        p_draft_lm_nax_m32= mk("draft_lm_nax_m32");
+        p_draft_arg2_batch= mk("draft_argmax_scatter_batch");
+        if (!p_first_touch || !p_embed_mlx4 || !p_gemv_mlx4 || !p_df_sdpa_batch || !p_topk16_s2) return false;
+
+        w_arena_ = std::make_unique<MetalArena>(ctx_, 4ull << 30, (size_t)(19.25 * 1073741824.0));
+        std::string eff_df_dir = use_dflash_ ? dflash_dir : "";
+        if (!load_qwen36_weights(model_dir, eff_df_dir, *w_arena_, W_, p_first_touch)) return false;
+        if (!W_.mtp.present) use_mtp_ = false;
+        if (!W_.dflash.loaded) use_dflash_ = false;
+
+        s_arena_ = std::make_unique<MetalArena>(ctx_, 5ull << 30, (size_t)(4.625 * 1073741824.0));
+        size_t kv_layer_bytes = (size_t)MAX_SLOTS * Qwen36Config::FA_KV_HEADS * max_ctx_ * Qwen36Config::FA_HEAD_DIM * 2ull;
+        for (uint32_t i = 0; i < Qwen36Config::NUM_FA_LAYERS; ++i) {
+            kv_fa_k[i] = s_arena_->alloc(kv_layer_bytes);
+            kv_fa_v[i] = s_arena_->alloc(kv_layer_bytes);
+        }
+        kv_mtp_k = s_arena_->alloc(kv_layer_bytes);
+        kv_mtp_v = s_arena_->alloc(kv_layer_bytes);
+
+        size_t conv_bytes = (size_t)(2 * MAX_SLOTS) * 3ull * Qwen36Config::GDN_CONV_DIM * 2ull;
+        size_t ssm_bytes  = (size_t)(2 * MAX_SLOTS) * Qwen36Config::GDN_V_HEADS * 128ull * 128ull * 4ull;
+        for (uint32_t i = 0; i < Qwen36Config::NUM_GDN_LAYERS; ++i) {
+            gdn_conv[i]   = s_arena_->alloc(conv_bytes);
+            gdn_ssm[i]    = s_arena_->alloc(ssm_bytes);
+            ver_gdn_x[i]  = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::GDN_CONV_DIM * 2ull);
+            ver_gdn_q[i]  = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::GDN_Q_DIM * 2ull);
+            ver_gdn_k[i]  = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::GDN_K_DIM * 2ull);
+            ver_gdn_v[i]  = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::GDN_V_DIM * 2ull);
+            ver_gdn_gb[i] = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::GDN_V_HEADS * 8ull);
+        }
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+            slot_h_last[s] = s_arena_->alloc(Qwen36Config::H * 2ull);
+            slot_mtp_ref_h[s] = s_arena_->alloc(4ull * Qwen36Config::H * 2ull);
+        }
+
+        // Scratch allocations
+        sc_tok_ids    = s_arena_->alloc(MAX_CHUNK * 4ull);
+        sc_slot_ids   = s_arena_->alloc(MAX_CHUNK * 4ull);
+        sc_pos_ids    = s_arena_->alloc(MAX_CHUNK * 4ull);
+        sc_h          = s_arena_->alloc(MAX_CHUNK * Qwen36Config::H * 2ull);
+        sc_norm       = s_arena_->alloc(MAX_CHUNK * Qwen36Config::H * 2ull);
+        sc_qkvzba     = s_arena_->alloc(MAX_CHUNK * Qwen36Config::GDN_IN_ALL_DIM * 2ull);
+        sc_gdn_q      = s_arena_->alloc(MAX_CHUNK * Qwen36Config::GDN_Q_DIM * 2ull);
+        sc_gdn_k      = s_arena_->alloc(MAX_CHUNK * Qwen36Config::GDN_K_DIM * 2ull);
+        sc_gdn_v      = s_arena_->alloc(MAX_CHUNK * Qwen36Config::GDN_V_DIM * 2ull);
+        sc_gdn_gb     = s_arena_->alloc(MAX_CHUNK * Qwen36Config::GDN_V_HEADS * 8ull);
+        sc_gdn_y      = s_arena_->alloc(MAX_CHUNK * Qwen36Config::GDN_V_DIM * 2ull);
+        sc_attn_out   = s_arena_->alloc(MAX_CHUNK * Qwen36Config::FA_O_IN_DIM * 2ull);
+        sc_fa_q       = s_arena_->alloc(MAX_CHUNK * Qwen36Config::FA_O_IN_DIM * 2ull);
+        sc_fa_gate    = s_arena_->alloc(MAX_CHUNK * Qwen36Config::FA_O_IN_DIM * 2ull);
+        sc_router_raw = s_arena_->alloc(MAX_CHUNK * Qwen36Config::ROUTER_ALL_DIM * 2ull);
+        sc_sh_gu      = s_arena_->alloc(MAX_CHUNK * Qwen36Config::SH_INTER * 2ull * 2ull);
+        sc_sh_act     = s_arena_->alloc(MAX_CHUNK * Qwen36Config::SH_INTER * 2ull);
+        sc_sh_gate    = s_arena_->alloc(MAX_CHUNK * 2ull);
+        sc_sh_out     = s_arena_->alloc(MAX_CHUNK * Qwen36Config::H * 2ull);
+        sc_moe_idx    = s_arena_->alloc(MAX_CHUNK * Qwen36Config::TOP_K * 4ull);
+        sc_moe_sc     = s_arena_->alloc(MAX_CHUNK * Qwen36Config::TOP_K * 2ull);
+        sc_moe_act    = s_arena_->alloc(MAX_CHUNK * Qwen36Config::TOP_K * Qwen36Config::MOE_INTER * 2ull);
+        sc_moe_y      = s_arena_->alloc(MAX_CHUNK * Qwen36Config::TOP_K * Qwen36Config::H * 2ull);
+
+        sc_u_exp    = s_arena_->alloc(256 * 4ull);
+        sc_u_cnt    = s_arena_->alloc(256 * 4ull);
+        sc_u_rows   = s_arena_->alloc(256 * 32 * 4ull);
+        sc_u_slots  = s_arena_->alloc(256 * 32 * 4ull);
+        sc_u_scores = s_arena_->alloc(256 * 32 * 2ull);
+        sc_u_num    = s_arena_->alloc(16);
+        sc_ind_up   = s_arena_->alloc(16);
+        sc_ind_dn   = s_arena_->alloc(16);
+
+        uint32_t max_tiles = MAX_CHUNK * Qwen36Config::TOP_K / 32 + 256;
+        sc_sorted_tok = s_arena_->alloc(MAX_CHUNK * Qwen36Config::TOP_K * 4ull);
+        sc_inv_pos    = s_arena_->alloc(MAX_CHUNK * Qwen36Config::TOP_K * 4ull);
+        sc_tile_exp   = s_arena_->alloc(max_tiles * 4ull);
+        sc_tile_m0    = s_arena_->alloc(max_tiles * 4ull);
+        sc_tile_mc    = s_arena_->alloc(max_tiles * 4ull);
+        sc_x_packed   = s_arena_->alloc(MAX_CHUNK * Qwen36Config::TOP_K * Qwen36Config::H * 2ull);
+
+        sc_mtp_in4096 = s_arena_->alloc(MAX_CHUNK * Qwen36Config::H * 2ull * 2ull);
+        sc_mtp_h      = s_arena_->alloc(MAX_CHUNK * Qwen36Config::H * 2ull);
+        sc_mtp_toks      = s_arena_->alloc(MAX_CHUNK * 4ull);
+        sc_mtp_h_in      = s_arena_->alloc((size_t)MAX_SLOTS * Qwen36Config::H * 2ull);
+        sc_mtp_ref_h     = s_arena_->alloc((size_t)MAX_SLOTS * 4ull * Qwen36Config::H * 2ull);
+        sc_mtp_ref_toks  = s_arena_->alloc(64 * 4);
+        sc_mtp_ref_slots = s_arena_->alloc(64 * 4);
+        sc_mtp_ref_pos   = s_arena_->alloc(64 * 4);
+        sc_mtp_btoks     = s_arena_->alloc(64 * 4);
+        sc_mtp_bslots    = s_arena_->alloc(64 * 4);
+        sc_mtp_bpos      = s_arena_->alloc(64 * 4);
+
+        sc_logits     = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::VOCAB_SIZE * 4ull);
+        sc_blk_val    = s_arena_->alloc(MAX_VERIFY_B * ARGMAX_BLOCKS * 4ull);
+        sc_blk_idx    = s_arena_->alloc(MAX_VERIFY_B * ARGMAX_BLOCKS * 4ull);
+        sc_argmax_out = s_arena_->alloc(MAX_VERIFY_B * 4ull);
+        sc_sk_tmp     = s_arena_->alloc(8ull * MAX_VERIFY_B * 4096ull * 4ull);
+
+        if (W_.dflash.loaded) {
+            size_t df_kv_bytes = (size_t)MAX_SLOTS * DF_RING * Qwen36Config::DF_KV_HEADS * Qwen36Config::DF_HEAD_DIM * 2ull;
+            for (uint32_t l = 0; l < Qwen36Config::DF_LAYERS; ++l) {
+                df_k_ring[l] = s_arena_->alloc(df_kv_bytes);
+                df_v_ring[l] = s_arena_->alloc(df_kv_bytes);
+            }
+            for (uint32_t t = 0; t < Qwen36Config::DF_NUM_TAPS; ++t) {
+                sc_df_cap_h[t] = s_arena_->alloc(MAX_CHUNK * Qwen36Config::H * 2ull);
+            }
+            sc_df_concat   = s_arena_->alloc(MAX_CHUNK * Qwen36Config::DF_NUM_TAPS * Qwen36Config::H * 2ull);
+            sc_df_ctx_proj = s_arena_->alloc(MAX_CHUNK * Qwen36Config::H * 2ull);
+            sc_df_ctx_norm = s_arena_->alloc(MAX_CHUNK * Qwen36Config::H * 2ull);
+            sc_df_ctx_kv   = s_arena_->alloc(MAX_CHUNK * Qwen36Config::DF_KV_DIM * 2ull);
+            sc_df_ctx_v    = s_arena_->alloc(MAX_CHUNK * Qwen36Config::DF_KV_DIM * 2ull);
+            sc_df_ing_src  = s_arena_->alloc(MAX_VERIFY_B * 4ull);
+            sc_df_ing_slot = s_arena_->alloc(MAX_VERIFY_B * 4ull);
+            sc_df_ing_pos  = s_arena_->alloc(MAX_VERIFY_B * 4ull);
+            sc_df_toks     = s_arena_->alloc(MAX_VERIFY_B * 4ull);
+            sc_df_res      = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::H * 2ull);
+            sc_df_norm     = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::H * 2ull);
+            sc_df_cproj    = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::DF_CONV_PROJ * 2ull);
+            sc_df_cout     = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::H * 2ull);
+            sc_df_branch   = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::H * 2ull);
+            sc_df_qkv      = s_arena_->alloc(MAX_VERIFY_B * (Qwen36Config::DF_Q_DIM + 2u * Qwen36Config::DF_KV_DIM) * 2ull);
+            sc_df_gu       = s_arena_->alloc(MAX_VERIFY_B * (2u * Qwen36Config::DF_INTER) * 2ull);
+            sc_df_q        = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::DF_Q_DIM * 2ull);
+            sc_df_q_rot    = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::DF_Q_DIM * 2ull);
+            sc_df_k        = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::DF_KV_DIM * 2ull);
+            sc_df_k_rot    = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::DF_KV_DIM * 2ull);
+            sc_df_v        = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::DF_KV_DIM * 2ull);
+            sc_df_aout     = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::DF_Q_DIM * 2ull);
+            sc_df_mlp      = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::DF_INTER * 2ull);
+            sc_df_mlp_u    = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::DF_INTER * 2ull);
+            sc_df_pred_h   = s_arena_->alloc(MAX_VERIFY_B * Qwen36Config::H * 2ull);
+            sc_df_pos_ids  = s_arena_->alloc(MAX_VERIFY_B * 4ull);
+            sc_df_stream_slots = s_arena_->alloc(MAX_SLOTS * 4ull);
+            sc_df_ctx_ends     = s_arena_->alloc(MAX_SLOTS * 4ull);
+            sc_df_ctx_starts   = s_arena_->alloc(MAX_SLOTS * 4ull);
+            uint32_t k_max = MAX_SLOTS * (Qwen36Config::DF_BLOCK - 1u);
+            uint32_t chunks = (Qwen36Config::VOCAB_SIZE + 1023u) / 1024u;
+            sc_df_logits   = s_arena_->alloc(k_max * Qwen36Config::VOCAB_SIZE * 4ull);
+            sc_df_topk_pv  = s_arena_->alloc(k_max * chunks * 16ull * 4ull);
+            sc_df_topk_pi  = s_arena_->alloc(k_max * chunks * 16ull * 4ull);
+            sc_df_topk_val = s_arena_->alloc(k_max * 16ull * 4ull);
+            sc_df_topk_id  = s_arena_->alloc(k_max * 16ull * 4ull);
+            sc_df_sel_h    = s_arena_->alloc(k_max * Qwen36Config::DF_SEL_RANK * 2ull);
+        }
+
+        s_arena_->commit_and_first_touch(p_first_touch);
+        fprintf(stderr, "[engine] Initialized Qwen3.6-35B-A3B Metal 4.1 (max_ctx=%u, slots=%u, spec=%s, tau=%.2f, state=%.2f GiB)\n",
+                max_ctx_, MAX_SLOTS,
+                use_dflash_ ? "DFlash2-B8" : (use_mtp_ ? "MTP" : "OFF"),
+                dflash_tau_, s_arena_->total_allocated_bytes() / 1073741824.0);
+        return true;
+    }
+
+    // ---- Low-level dispatch helpers ----
+    void enc_embed(uint64_t tok_ids_addr, uint64_t out_addr, uint32_t B) {
+        struct { uint32_t B, H; } p{B, Qwen36Config::H};
+        mm_enc_set_pipeline(ctx_, p_embed_mlx4);
+        mm_argtable_set_addr(at_, 0, tok_ids_addr);
+        mm_argtable_set_addr(at_, 1, W_.embed_tokens.w.gpu_addr);
+        mm_argtable_set_addr(at_, 2, W_.embed_tokens.s.gpu_addr);
+        mm_argtable_set_addr(at_, 3, W_.embed_tokens.b.gpu_addr);
+        mm_argtable_set_addr(at_, 4, out_addr);
+        mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &p, sizeof(p)));
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+        mm_enc_barrier(ctx_);
+    }
+
+    void enc_rmsnorm(uint64_t x_addr, uint64_t w_addr, uint64_t y_addr, uint32_t B, uint32_t D = Qwen36Config::H) {
+        struct { uint32_t B, D; float eps; } p{B, D, Qwen36Config::RMS_EPS};
+        mm_enc_set_pipeline(ctx_, p_rms_norm);
+        mm_argtable_set_addr(at_, 0, x_addr);
+        mm_argtable_set_addr(at_, 1, w_addr);
+        mm_argtable_set_addr(at_, 2, y_addr);
+        mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &p, sizeof(p)));
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+        mm_enc_barrier(ctx_);
+    }
+
+    void enc_bf16_linear(uint64_t X_addr, uint64_t W_addr, uint64_t aux_addr, uint64_t Y_addr,
+                         uint32_t M, uint32_t N, uint32_t K, uint32_t flags, bool barrier = true) {
+        if (M <= 8) {
+            struct { uint32_t B, N, K, flags; } p{M, N, K, flags};
+            mm_enc_set_pipeline(ctx_, p_bf16_mb);
+            mm_argtable_set_addr(at_, 0, X_addr);
+            mm_argtable_set_addr(at_, 1, W_addr);
+            mm_argtable_set_addr(at_, 2, aux_addr ? aux_addr : Y_addr);
+            mm_argtable_set_addr(at_, 3, Y_addr);
+            mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &p, sizeof(p)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, (N + 7u) >> 3, (M + 7u) >> 3, 1, 128, 1, 1);
+        } else {
+            struct { int32_t M, N, K; uint32_t flags; } p{(int32_t)M, (int32_t)N, (int32_t)K, flags};
+            mm_enc_set_pipeline(ctx_, p_bf16_nax_m32);
+            mm_argtable_set_addr(at_, 0, X_addr);
+            mm_argtable_set_addr(at_, 1, W_addr);
+            mm_argtable_set_addr(at_, 2, aux_addr ? aux_addr : Y_addr);
+            mm_argtable_set_addr(at_, 3, Y_addr);
+            mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &p, sizeof(p)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, (N + 63u) >> 6, (M + 31u) >> 5, 1, 128, 1, 1);
+        }
+        if (barrier) mm_enc_barrier(ctx_);
+    }
+
+    void enc_q4_linear(uint64_t X_addr, const Q4Linear& L, uint64_t aux_addr, uint64_t Y_addr,
+                       uint32_t M, uint32_t flags, bool barrier = true) {
+        if (M >= 5 && M <= 32 && L.N <= 4096u && L.K >= 4096u && (L.K % 128u == 0u)) {
+            const uint32_t SK = (L.N <= 2048u) ? q4_sk_ : 4u;
+            struct { uint32_t M, N, K, sk; } skp{M, L.N, L.K, SK};
+            MMPipeline* psk = (M <= 8) ? p_q4_nax_sk_m8 : ((M <= 16) ? p_q4_nax_sk_m16 : p_q4_nax_sk_m32);
+            mm_enc_set_pipeline(ctx_, psk);
+            mm_argtable_set_addr(at_, 0, X_addr);
+            mm_argtable_set_addr(at_, 1, L.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, L.s.gpu_addr);
+            mm_argtable_set_addr(at_, 3, sc_sk_tmp.gpu_addr);
+            mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &skp, sizeof(skp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, (L.N + 31u) >> 5, SK, 1, 128, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            struct { uint32_t total, sk, flags; } rp{M * L.N, SK, flags};
+            mm_enc_set_pipeline(ctx_, p_splitk_reduce);
+            mm_argtable_set_addr(at_, 0, sc_sk_tmp.gpu_addr);
+            mm_argtable_set_addr(at_, 1, aux_addr ? aux_addr : Y_addr);
+            mm_argtable_set_addr(at_, 2, Y_addr);
+            mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &rp, sizeof(rp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_threads(ctx_, (rp.total + 3u) >> 2, 1, 1, 256, 1, 1);
+            if (barrier) mm_enc_barrier(ctx_);
+            return;
+        }
+        struct { uint32_t M, N, K, flags; } p{M, L.N, L.K, flags};
+        mm_argtable_set_addr(at_, 0, X_addr);
+        mm_argtable_set_addr(at_, 1, L.w.gpu_addr);
+        mm_argtable_set_addr(at_, 2, L.s.gpu_addr);
+        mm_argtable_set_addr(at_, 3, aux_addr ? aux_addr : Y_addr);
+        mm_argtable_set_addr(at_, 4, Y_addr);
+        mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &p, sizeof(p)));
+        mm_enc_set_argtable(ctx_, at_);
+        if (M <= 4) {
+            mm_enc_set_pipeline(ctx_, p_q4_mb);
+            mm_enc_dispatch_tg(ctx_, (L.N + 3u) >> 2, (M + 7u) >> 3, 1, 128, 1, 1);
+        } else if (M <= 8) {
+            mm_enc_set_pipeline(ctx_, p_q4_nax_m8);
+            mm_enc_dispatch_tg(ctx_, (L.N + 31u) >> 5, 1, 1, 128, 1, 1);
+        } else if (M <= 16) {
+            mm_enc_set_pipeline(ctx_, p_q4_nax_m16);
+            mm_enc_dispatch_tg(ctx_, (L.N + 31u) >> 5, 1, 1, 128, 1, 1);
+        } else {
+            mm_enc_set_pipeline(ctx_, p_q4_nax_m32);
+            mm_enc_dispatch_tg(ctx_, (L.N + 31u) >> 5, (M + 31u) >> 5, 1, 128, 1, 1);
+        }
+        if (barrier) mm_enc_barrier(ctx_);
+    }
+
+    void enc_q4_gu_silu(uint64_t X_addr, const Q4Linear& wgu, const Q4Linear& wg, const Q4Linear& wu, uint64_t Y_addr, uint32_t M) {
+        if (M >= 5 && M <= MAX_VERIFY_B) {
+            enc_q4_linear(X_addr, wgu, 0, sc_df_gu.gpu_addr, M, 1u, true);
+            struct { uint32_t M, N; } sp{M, wg.N};
+            mm_enc_set_pipeline(ctx_, p_silu_split_gu);
+            mm_argtable_set_addr(at_, 0, sc_df_gu.gpu_addr);
+            mm_argtable_set_addr(at_, 1, Y_addr);
+            mm_argtable_set_addr(at_, 2, mm_push_constants(ctx_, &sp, sizeof(sp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_threads(ctx_, wg.N >> 2, M, 1, 64, 1, 1);
+            mm_enc_barrier(ctx_);
+        } else {
+            struct { uint32_t M, N, K, flags; } p{M, wg.N, wg.K, 1u};
+            mm_enc_set_pipeline(ctx_, p_q4_gu_mb);
+            mm_argtable_set_addr(at_, 0, X_addr);
+            mm_argtable_set_addr(at_, 1, wg.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, wg.s.gpu_addr);
+            mm_argtable_set_addr(at_, 3, wu.w.gpu_addr);
+            mm_argtable_set_addr(at_, 4, wu.s.gpu_addr);
+            mm_argtable_set_addr(at_, 5, Y_addr);
+            mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &p, sizeof(p)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, (wg.N + 3u) >> 2, (M + 7u) >> 3, 1, 128, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+    }
+
+    void enc_linear(const MlxLinear& L, uint64_t X_addr, uint64_t aux_addr, uint64_t Y_addr,
+                    uint32_t M, uint32_t flags, bool barrier = true) {
+        if (L.bits == 4 && M >= nax_m8_min_ && M <= 32 && (L.K % 128u == 0u) && L.N <= sk_nmax_ && L.K >= 2048u) {
+            const uint32_t SK = (L.N <= 2048u) ? sk_val_ : 4u;
+            struct { uint32_t M, N, K, sk; } skp{M, L.N, L.K, SK};
+            MMPipeline* psk = (M <= 8) ? p_gemm_mlx4_sk_m8 : ((M <= 16) ? p_gemm_mlx4_sk_m16 : p_gemm_mlx4_sk_m32);
+            mm_enc_set_pipeline(ctx_, psk);
+            mm_argtable_set_addr(at_, 0, X_addr);
+            mm_argtable_set_addr(at_, 1, L.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, L.s.gpu_addr);
+            mm_argtable_set_addr(at_, 3, L.b.gpu_addr);
+            mm_argtable_set_addr(at_, 4, sc_sk_tmp.gpu_addr);
+            mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &skp, sizeof(skp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, (L.N + 31u) >> 5, SK, 1, 128, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            struct { uint32_t total, sk, flags; } rp{M * L.N, SK, flags};
+            mm_enc_set_pipeline(ctx_, p_splitk_reduce);
+            mm_argtable_set_addr(at_, 0, sc_sk_tmp.gpu_addr);
+            mm_argtable_set_addr(at_, 1, aux_addr ? aux_addr : Y_addr);
+            mm_argtable_set_addr(at_, 2, Y_addr);
+            mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &rp, sizeof(rp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_threads(ctx_, (rp.total + 3u) >> 2, 1, 1, 256, 1, 1);
+            if (barrier) mm_enc_barrier(ctx_);
+            return;
+        }
+
+        struct { uint32_t M, N, K, flags; } p{M, L.N, L.K, flags};
+        mm_argtable_set_addr(at_, 0, X_addr);
+        mm_argtable_set_addr(at_, 1, L.w.gpu_addr);
+        mm_argtable_set_addr(at_, 2, L.s.gpu_addr);
+        mm_argtable_set_addr(at_, 3, L.b.gpu_addr);
+        mm_argtable_set_addr(at_, 4, aux_addr ? aux_addr : Y_addr);
+        mm_argtable_set_addr(at_, 5, Y_addr);
+        mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &p, sizeof(p)));
+        mm_enc_set_argtable(ctx_, at_);
+
+        if (M == 1 && L.bits == 4 && (L.K % 512u == 0u)) {
+            mm_enc_set_pipeline(ctx_, p_gemv_mlx4_b1);
+            mm_enc_dispatch_tg(ctx_, (L.N + 15u) >> 4, 1, 1, 128, 1, 1);
+        } else if (L.bits == 4 && M < nax_m8_min_ && M <= 4) {
+            mm_enc_set_pipeline(ctx_, p_gemv_mlx4_2r);
+            mm_enc_dispatch_tg(ctx_, (L.N + 7u) >> 3, 1, 1, 128, 1, 1);
+        } else if (L.bits == 4 && M >= nax_m8_min_ && M <= 32 && (L.K % 128u == 0u) && !(M > 16 && L.N >= 32768u)) {
+            MMPipeline* pb = (M <= 8) ? p_gemm_mlx4_bn32_m8 : ((M <= 16) ? p_gemm_mlx4_bn32_m16 : p_gemm_mlx4_bn32_m32);
+            mm_enc_set_pipeline(ctx_, pb);
+            mm_enc_dispatch_tg(ctx_, (L.N + 31u) >> 5, 1, 1, 128, 1, 1);
+        } else if (M <= 8) {
+            mm_enc_set_pipeline(ctx_, (L.bits == 8) ? p_gemv_mlx8 : p_gemv_mlx4);
+            mm_enc_dispatch_tg(ctx_, (L.N + 3u) >> 2, (M + 7u) >> 3, 1, 128, 1, 1);
+        } else if (L.bits == 8) {
+            mm_enc_set_pipeline(ctx_, p_gemm_mlx8_m32);
+            mm_enc_dispatch_tg(ctx_, (L.N + 63u) >> 6, (M + 31u) >> 5, 1, 128, 1, 1);
+        } else if (M >= 96) {
+            mm_enc_set_pipeline(ctx_, p_gemm_mlx4_m128);
+            mm_enc_dispatch_tg(ctx_, (L.N + 63u) >> 6, (M + 127u) >> 7, 1, 128, 1, 1);
+        } else {
+            mm_enc_set_pipeline(ctx_, p_gemm_mlx4_m32);
+            mm_enc_dispatch_tg(ctx_, (L.N + 63u) >> 6, (M + 31u) >> 5, 1, 128, 1, 1);
+        }
+        if (barrier) mm_enc_barrier(ctx_);
+    }
+
+    void enc_argmax(uint64_t logits_addr, uint32_t B) {
+        struct { uint32_t B, V, blocks; } p{B, Qwen36Config::VOCAB_SIZE, ARGMAX_BLOCKS};
+        uint64_t pa = mm_push_constants(ctx_, &p, sizeof(p));
+        mm_enc_set_pipeline(ctx_, p_argmax_s1);
+        mm_argtable_set_addr(at_, 0, logits_addr);
+        mm_argtable_set_addr(at_, 1, sc_blk_val.gpu_addr);
+        mm_argtable_set_addr(at_, 2, sc_blk_idx.gpu_addr);
+        mm_argtable_set_addr(at_, 3, pa);
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, ARGMAX_BLOCKS, B, 1, 256, 1, 1);
+        mm_enc_barrier(ctx_);
+
+        mm_enc_set_pipeline(ctx_, p_argmax_s2);
+        mm_argtable_set_addr(at_, 0, sc_blk_val.gpu_addr);
+        mm_argtable_set_addr(at_, 1, sc_blk_idx.gpu_addr);
+        mm_argtable_set_addr(at_, 2, sc_argmax_out.gpu_addr);
+        mm_argtable_set_addr(at_, 3, pa);
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+        mm_enc_barrier(ctx_);
+    }
+
+    void enc_moe_block(const MoeWeights& mw, uint64_t norm_addr, uint64_t h_addr, uint32_t B) {
+        enc_linear(mw.router_all, norm_addr, 0, sc_router_raw.gpu_addr, B, 1u, false);
+        enc_linear(mw.sh_gate_up, norm_addr, 0, sc_sh_gu.gpu_addr, B, 1u, true);
+
+        if (B == 1 || B > 32) {
+            struct { uint32_t R, stride_router; } rp{B, Qwen36Config::ROUTER_ALL_DIM};
+            mm_enc_set_pipeline(ctx_, p_moe_router);
+            mm_argtable_set_addr(at_, 0, sc_router_raw.gpu_addr);
+            mm_argtable_set_addr(at_, 1, sc_sh_gu.gpu_addr);
+            mm_argtable_set_addr(at_, 2, sc_moe_idx.gpu_addr);
+            mm_argtable_set_addr(at_, 3, sc_moe_sc.gpu_addr);
+            mm_argtable_set_addr(at_, 4, sc_sh_act.gpu_addr);
+            mm_argtable_set_addr(at_, 5, sc_sh_gate.gpu_addr);
+            mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &rp, sizeof(rp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+
+        if (B == 1) {
+            struct { uint32_t R, H, N, topk; } mp{1, Qwen36Config::H, Qwen36Config::MOE_INTER, Qwen36Config::TOP_K};
+            uint64_t mpa = mm_push_constants(ctx_, &mp, sizeof(mp));
+            mm_enc_set_pipeline(ctx_, p_moe_up_b1);
+            mm_argtable_set_addr(at_, 0, norm_addr);
+            mm_argtable_set_addr(at_, 1, mw.sw_gate.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, mw.sw_gate.s.gpu_addr);
+            mm_argtable_set_addr(at_, 3, mw.sw_gate.b.gpu_addr);
+            mm_argtable_set_addr(at_, 4, mw.sw_up.w.gpu_addr);
+            mm_argtable_set_addr(at_, 5, mw.sw_up.s.gpu_addr);
+            mm_argtable_set_addr(at_, 6, mw.sw_up.b.gpu_addr);
+            mm_argtable_set_addr(at_, 7, sc_moe_idx.gpu_addr);
+            mm_argtable_set_addr(at_, 8, sc_moe_act.gpu_addr);
+            mm_argtable_set_addr(at_, 9, mpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, Qwen36Config::TOP_K * (Qwen36Config::MOE_INTER >> 3), 1, 1, 128, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            mm_enc_set_pipeline(ctx_, p_moe_dn_b1);
+            mm_argtable_set_addr(at_, 0, sc_moe_act.gpu_addr);
+            mm_argtable_set_addr(at_, 1, mw.sw_down.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, mw.sw_down.s.gpu_addr);
+            mm_argtable_set_addr(at_, 3, mw.sw_down.b.gpu_addr);
+            mm_argtable_set_addr(at_, 4, sc_moe_idx.gpu_addr);
+            mm_argtable_set_addr(at_, 5, sc_moe_sc.gpu_addr);
+            mm_argtable_set_addr(at_, 6, sc_sh_act.gpu_addr);
+            mm_argtable_set_addr(at_, 7, mw.sh_down.w.gpu_addr);
+            mm_argtable_set_addr(at_, 8, mw.sh_down.s.gpu_addr);
+            mm_argtable_set_addr(at_, 9, mw.sh_down.b.gpu_addr);
+            mm_argtable_set_addr(at_, 10, sc_sh_gate.gpu_addr);
+            mm_argtable_set_addr(at_, 11, h_addr);
+            mm_argtable_set_addr(at_, 12, mpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, Qwen36Config::H >> 3, 1, 1, 128, 1, 1);
+            mm_enc_barrier(ctx_);
+        } else if (B <= 32) {
+            struct { uint32_t R, stride_router, topk, up_t, dn_t; } rdp{B, Qwen36Config::ROUTER_ALL_DIM, Qwen36Config::TOP_K, Qwen36Config::MOE_INTER >> 3, Qwen36Config::H >> 4};
+            mm_enc_set_pipeline(ctx_, p_moe_router_dedup);
+            mm_argtable_set_addr(at_, 0, sc_router_raw.gpu_addr);
+            mm_argtable_set_addr(at_, 1, sc_sh_gu.gpu_addr);
+            mm_argtable_set_addr(at_, 2, sc_sh_act.gpu_addr);
+            mm_argtable_set_addr(at_, 3, sc_sh_gate.gpu_addr);
+            mm_argtable_set_addr(at_, 4, sc_u_exp.gpu_addr);
+            mm_argtable_set_addr(at_, 5, sc_u_cnt.gpu_addr);
+            mm_argtable_set_addr(at_, 6, sc_u_rows.gpu_addr);
+            mm_argtable_set_addr(at_, 7, sc_u_slots.gpu_addr);
+            mm_argtable_set_addr(at_, 8, sc_u_scores.gpu_addr);
+            mm_argtable_set_addr(at_, 9, sc_ind_up.gpu_addr);
+            mm_argtable_set_addr(at_, 10, sc_ind_dn.gpu_addr);
+            mm_argtable_set_addr(at_, 11, sc_u_num.gpu_addr);
+            mm_argtable_set_addr(at_, 12, mm_push_constants(ctx_, &rdp, sizeof(rdp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 1, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            struct { uint32_t R, H, N, topk; } mp{B, Qwen36Config::H, Qwen36Config::MOE_INTER, Qwen36Config::TOP_K};
+            uint64_t mpa = mm_push_constants(ctx_, &mp, sizeof(mp));
+
+            mm_enc_set_pipeline(ctx_, p_moe_up_dedup);
+            mm_argtable_set_addr(at_, 0, norm_addr);
+            mm_argtable_set_addr(at_, 1, mw.sw_gate.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, mw.sw_gate.s.gpu_addr);
+            mm_argtable_set_addr(at_, 3, mw.sw_gate.b.gpu_addr);
+            mm_argtable_set_addr(at_, 4, mw.sw_up.w.gpu_addr);
+            mm_argtable_set_addr(at_, 5, mw.sw_up.s.gpu_addr);
+            mm_argtable_set_addr(at_, 6, mw.sw_up.b.gpu_addr);
+            mm_argtable_set_addr(at_, 7, sc_u_exp.gpu_addr);
+            mm_argtable_set_addr(at_, 8, sc_u_cnt.gpu_addr);
+            mm_argtable_set_addr(at_, 9, sc_u_rows.gpu_addr);
+            mm_argtable_set_addr(at_, 10, sc_u_slots.gpu_addr);
+            mm_argtable_set_addr(at_, 11, sc_u_num.gpu_addr);
+            mm_argtable_set_addr(at_, 12, sc_moe_act.gpu_addr);
+            mm_argtable_set_addr(at_, 13, mpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg_indirect(ctx_, sc_ind_up.gpu_addr, 128, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            mm_enc_set_pipeline(ctx_, p_moe_dn_dedup);
+            mm_argtable_set_addr(at_, 0, sc_moe_act.gpu_addr);
+            mm_argtable_set_addr(at_, 1, mw.sw_down.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, mw.sw_down.s.gpu_addr);
+            mm_argtable_set_addr(at_, 3, mw.sw_down.b.gpu_addr);
+            mm_argtable_set_addr(at_, 4, sc_u_exp.gpu_addr);
+            mm_argtable_set_addr(at_, 5, sc_u_cnt.gpu_addr);
+            mm_argtable_set_addr(at_, 6, sc_u_slots.gpu_addr);
+            mm_argtable_set_addr(at_, 7, sc_u_scores.gpu_addr);
+            mm_argtable_set_addr(at_, 8, sc_u_num.gpu_addr);
+            mm_argtable_set_addr(at_, 9, sc_moe_y.gpu_addr);
+            mm_argtable_set_addr(at_, 10, mpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg_indirect(ctx_, sc_ind_dn.gpu_addr, 128, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            mm_enc_set_pipeline(ctx_, p_moe_comb_sh);
+            mm_argtable_set_addr(at_, 0, sc_moe_y.gpu_addr);
+            mm_argtable_set_addr(at_, 1, sc_sh_act.gpu_addr);
+            mm_argtable_set_addr(at_, 2, mw.sh_down.w.gpu_addr);
+            mm_argtable_set_addr(at_, 3, mw.sh_down.s.gpu_addr);
+            mm_argtable_set_addr(at_, 4, mw.sh_down.b.gpu_addr);
+            mm_argtable_set_addr(at_, 5, sc_sh_gate.gpu_addr);
+            mm_argtable_set_addr(at_, 6, h_addr);
+            mm_argtable_set_addr(at_, 7, mpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, Qwen36Config::H >> 3, 1, 1, 128, 1, 1);
+            mm_enc_barrier(ctx_);
+        } else {
+            struct { uint32_t R, topk; } sp{B, Qwen36Config::TOP_K};
+            mm_enc_set_pipeline(ctx_, p_moe_pf_sort);
+            mm_argtable_set_addr(at_, 0, sc_moe_idx.gpu_addr);
+            mm_argtable_set_addr(at_, 1, sc_sorted_tok.gpu_addr);
+            mm_argtable_set_addr(at_, 2, sc_inv_pos.gpu_addr);
+            mm_argtable_set_addr(at_, 3, sc_tile_exp.gpu_addr);
+            mm_argtable_set_addr(at_, 4, sc_tile_m0.gpu_addr);
+            mm_argtable_set_addr(at_, 5, sc_tile_mc.gpu_addr);
+            mm_argtable_set_addr(at_, 6, sc_ind_up.gpu_addr);
+            mm_argtable_set_addr(at_, 7, sc_ind_dn.gpu_addr);
+            mm_argtable_set_addr(at_, 8, mm_push_constants(ctx_, &sp, sizeof(sp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 1, 1, 1, 256, 1, 1);
+
+            enc_linear(mw.sh_down, sc_sh_act.gpu_addr, 0, sc_sh_out.gpu_addr, B, 1u, true);
+
+            mm_enc_set_pipeline(ctx_, p_moe_pf_gather);
+            mm_argtable_set_addr(at_, 0, norm_addr);
+            mm_argtable_set_addr(at_, 1, sc_sorted_tok.gpu_addr);
+            mm_argtable_set_addr(at_, 2, sc_x_packed.gpu_addr);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, B * Qwen36Config::TOP_K, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            mm_enc_set_pipeline(ctx_, p_moe_pf_up_nax);
+            mm_argtable_set_addr(at_, 0, sc_x_packed.gpu_addr);
+            mm_argtable_set_addr(at_, 1, mw.sw_gate.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, mw.sw_gate.s.gpu_addr);
+            mm_argtable_set_addr(at_, 3, mw.sw_gate.b.gpu_addr);
+            mm_argtable_set_addr(at_, 4, mw.sw_up.w.gpu_addr);
+            mm_argtable_set_addr(at_, 5, mw.sw_up.s.gpu_addr);
+            mm_argtable_set_addr(at_, 6, mw.sw_up.b.gpu_addr);
+            mm_argtable_set_addr(at_, 7, sc_tile_exp.gpu_addr);
+            mm_argtable_set_addr(at_, 8, sc_tile_m0.gpu_addr);
+            mm_argtable_set_addr(at_, 9, sc_tile_mc.gpu_addr);
+            mm_argtable_set_addr(at_, 10, sc_moe_act.gpu_addr);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg_indirect(ctx_, sc_ind_up.gpu_addr, 128, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            mm_enc_set_pipeline(ctx_, p_moe_pf_dn_nax);
+            mm_argtable_set_addr(at_, 0, sc_moe_act.gpu_addr);
+            mm_argtable_set_addr(at_, 1, mw.sw_down.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, mw.sw_down.s.gpu_addr);
+            mm_argtable_set_addr(at_, 3, mw.sw_down.b.gpu_addr);
+            mm_argtable_set_addr(at_, 4, sc_tile_exp.gpu_addr);
+            mm_argtable_set_addr(at_, 5, sc_tile_m0.gpu_addr);
+            mm_argtable_set_addr(at_, 6, sc_tile_mc.gpu_addr);
+            mm_argtable_set_addr(at_, 7, sc_moe_y.gpu_addr);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg_indirect(ctx_, sc_ind_dn.gpu_addr, 128, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            mm_enc_set_pipeline(ctx_, p_moe_pf_combine);
+            mm_argtable_set_addr(at_, 0, sc_moe_y.gpu_addr);
+            mm_argtable_set_addr(at_, 1, sc_inv_pos.gpu_addr);
+            mm_argtable_set_addr(at_, 2, sc_moe_sc.gpu_addr);
+            mm_argtable_set_addr(at_, 3, sc_sh_out.gpu_addr);
+            mm_argtable_set_addr(at_, 4, sc_sh_gate.gpu_addr);
+            mm_argtable_set_addr(at_, 5, h_addr);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+    }
+
+    void enc_fa_layer(const FullAttnWeights& fa, const Slice& k_cache, const Slice& v_cache,
+                      uint64_t norm_addr, uint64_t h_addr, uint32_t B,
+                      bool is_prefill, uint32_t start_pos, uint32_t slot,
+                      uint64_t pos_ids_override = 0, uint64_t slot_ids_override = 0,
+                      uint32_t tree_base_pos = 0u, uint32_t tree_mask_lo = 0u, uint32_t tree_mask_hi = 0u) {
+        enc_linear(fa.qkv_proj, norm_addr, 0, sc_qkvzba.gpu_addr, B, 1u, true);
+
+        uint32_t slot_stride = Qwen36Config::FA_KV_HEADS * max_ctx_ * Qwen36Config::FA_HEAD_DIM;
+        {
+            struct {
+                uint32_t B, q_heads, kv_heads, head_dim, qkv_dim, max_ctx, q_head_major, slot_stride;
+                float rope_theta, eps;
+                uint32_t tree_base_pos;
+            } fp{B, Qwen36Config::FA_Q_HEADS, Qwen36Config::FA_KV_HEADS, Qwen36Config::FA_HEAD_DIM,
+                 Qwen36Config::FA_QKV_DIM, max_ctx_, is_prefill ? 1u : 0u, slot_stride,
+                 Qwen36Config::ROPE_THETA, Qwen36Config::RMS_EPS, tree_base_pos};
+            mm_enc_set_pipeline(ctx_, p_fa_prep);
+            mm_argtable_set_addr(at_, 0, sc_qkvzba.gpu_addr);
+            mm_argtable_set_addr(at_, 1, fa.q_norm.gpu_addr);
+            mm_argtable_set_addr(at_, 2, fa.k_norm.gpu_addr);
+            mm_argtable_set_addr(at_, 3, slot_ids_override ? slot_ids_override : sc_slot_ids.gpu_addr);
+            mm_argtable_set_addr(at_, 4, pos_ids_override ? pos_ids_override : sc_pos_ids.gpu_addr);
+            mm_argtable_set_addr(at_, 5, sc_fa_q.gpu_addr);
+            mm_argtable_set_addr(at_, 6, sc_fa_gate.gpu_addr);
+            mm_argtable_set_addr(at_, 7, k_cache.gpu_addr);
+            mm_argtable_set_addr(at_, 8, v_cache.gpu_addr);
+            mm_argtable_set_addr(at_, 9, mm_push_constants(ctx_, &fp, sizeof(fp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, Qwen36Config::FA_Q_HEADS + Qwen36Config::FA_KV_HEADS, B, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+
+        {
+            struct {
+                uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride;
+                float scale;
+                uint32_t tree_base_pos, tree_mask_lo, tree_mask_hi;
+            } ap{B, start_pos, slot, Qwen36Config::FA_Q_HEADS, Qwen36Config::FA_KV_HEADS,
+                 max_ctx_, slot_stride, 0.0625f, tree_base_pos, tree_mask_lo, tree_mask_hi};
+            if (is_prefill) {
+                mm_enc_set_pipeline(ctx_, p_fa_pf_nax);
+                mm_argtable_set_addr(at_, 0, sc_fa_q.gpu_addr);
+                mm_argtable_set_addr(at_, 1, sc_fa_gate.gpu_addr);
+                mm_argtable_set_addr(at_, 2, k_cache.gpu_addr);
+                mm_argtable_set_addr(at_, 3, v_cache.gpu_addr);
+                mm_argtable_set_addr(at_, 4, sc_attn_out.gpu_addr);
+                mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, Qwen36Config::FA_Q_HEADS, (B + 31u) >> 5, 1, 128, 1, 1);
+            } else {
+                mm_enc_set_pipeline(ctx_, p_fa_dec);
+                mm_argtable_set_addr(at_, 0, sc_fa_q.gpu_addr);
+                mm_argtable_set_addr(at_, 1, sc_fa_gate.gpu_addr);
+                mm_argtable_set_addr(at_, 2, k_cache.gpu_addr);
+                mm_argtable_set_addr(at_, 3, v_cache.gpu_addr);
+                mm_argtable_set_addr(at_, 4, slot_ids_override ? slot_ids_override : sc_slot_ids.gpu_addr);
+                mm_argtable_set_addr(at_, 5, pos_ids_override ? pos_ids_override : sc_pos_ids.gpu_addr);
+                mm_argtable_set_addr(at_, 6, sc_attn_out.gpu_addr);
+                mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, Qwen36Config::FA_Q_HEADS, B, 1, 256, 1, 1);
+            }
+            mm_enc_barrier(ctx_);
+        }
+
+        enc_linear(fa.o_proj, sc_attn_out.gpu_addr, h_addr, h_addr, B, 3u, true);
+    }
+
+    void enc_forward_40layers(
+        uint32_t B, uint32_t toks_per_slot, uint32_t slot, uint32_t start_pos,
+        bool is_prefill, uint32_t in_buf_mask, uint32_t out_buf_mask,
+        bool save_ver_gdn, bool capture_df_taps, bool compute_logits, uint32_t logits_row_off, uint32_t logits_B,
+        uint32_t tree_base_pos = 0u, uint32_t tree_mask_lo = 0u, uint32_t tree_mask_hi = 0u,
+        uint32_t fork_depth = 0u, uint32_t b1_start = 0u
+    ) {
+        enc_embed(sc_tok_ids.gpu_addr, sc_h.gpu_addr, B);
+
+        for (uint32_t l = 0; l < Qwen36Config::NUM_LAYERS; ++l) {
+            const auto& lw = W_.layers[l];
+            enc_rmsnorm(sc_h.gpu_addr, lw.attn_norm.gpu_addr, sc_norm.gpu_addr, B);
+
+            if (!lw.is_full) {
+                int gi = Qwen36Config::gdn_idx((int)l);
+                enc_linear(lw.gdn.in_proj_all, sc_norm.gpu_addr, 0, sc_qkvzba.gpu_addr, B, 1u, true);
+
+                struct {
+                    uint32_t B, toks_per_slot, slot, row_off, in_buf_mask, out_buf_mask, max_slots;
+                    uint32_t conv_dim, stride_all, conv_stride, ssm_stride;
+                    float eps;
+                    uint32_t fork_depth, b1_start, row_map_lo, row_map_hi;
+                } gp{B, toks_per_slot, slot, 0u, in_buf_mask, out_buf_mask, MAX_SLOTS,
+                     Qwen36Config::GDN_CONV_DIM, Qwen36Config::GDN_IN_ALL_DIM,
+                     3u * Qwen36Config::GDN_CONV_DIM, Qwen36Config::GDN_V_HEADS * 128u * 128u,
+                     Qwen36Config::RMS_EPS, fork_depth, b1_start, 0u, 0u};
+                uint64_t gpa = mm_push_constants(ctx_, &gp, sizeof(gp));
+
+                uint64_t q_addr  = save_ver_gdn ? ver_gdn_q[gi].gpu_addr  : sc_gdn_q.gpu_addr;
+                uint64_t k_addr  = save_ver_gdn ? ver_gdn_k[gi].gpu_addr  : sc_gdn_k.gpu_addr;
+                uint64_t v_addr  = save_ver_gdn ? ver_gdn_v[gi].gpu_addr  : sc_gdn_v.gpu_addr;
+                uint64_t gb_addr = save_ver_gdn ? ver_gdn_gb[gi].gpu_addr : sc_gdn_gb.gpu_addr;
+
+                if (save_ver_gdn) {
+                    mm_enc_set_pipeline(ctx_, p_gdn_save_x);
+                    mm_argtable_set_addr(at_, 0, sc_qkvzba.gpu_addr);
+                    mm_argtable_set_addr(at_, 1, ver_gdn_x[gi].gpu_addr);
+                    mm_argtable_set_addr(at_, 2, gpa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, (Qwen36Config::GDN_CONV_DIM / 4 + 255u) / 256u, B, 1, 256, 1, 1);
+                }
+
+                bool use_par_conv = (is_prefill && B >= 32u && toks_per_slot == B && !save_ver_gdn);
+                if (use_par_conv) {
+                    mm_enc_set_pipeline(ctx_, p_gdn_conv_pf);
+                    mm_argtable_set_addr(at_, 0, sc_qkvzba.gpu_addr);
+                    mm_argtable_set_addr(at_, 1, gdn_conv[gi].gpu_addr);
+                    mm_argtable_set_addr(at_, 2, lw.gdn.conv_w.gpu_addr);
+                    mm_argtable_set_addr(at_, 3, q_addr);
+                    mm_argtable_set_addr(at_, 4, k_addr);
+                    mm_argtable_set_addr(at_, 5, v_addr);
+                    mm_argtable_set_addr(at_, 6, gpa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, 64, (B + 15u) >> 4, 1, 128, 1, 1);
+                } else {
+                    mm_enc_set_pipeline(ctx_, p_gdn_conv);
+                    mm_argtable_set_addr(at_, 0, sc_qkvzba.gpu_addr);
+                    mm_argtable_set_addr(at_, 1, gdn_conv[gi].gpu_addr);
+                    mm_argtable_set_addr(at_, 2, gdn_conv[gi].gpu_addr);
+                    mm_argtable_set_addr(at_, 3, lw.gdn.conv_w.gpu_addr);
+                    mm_argtable_set_addr(at_, 4, sc_slot_ids.gpu_addr);
+                    mm_argtable_set_addr(at_, 5, q_addr);
+                    mm_argtable_set_addr(at_, 6, k_addr);
+                    mm_argtable_set_addr(at_, 7, v_addr);
+                    mm_argtable_set_addr(at_, 8, gpa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, 64, B / toks_per_slot, 1, 128, 1, 1);
+                }
+
+                mm_enc_set_pipeline(ctx_, p_gdn_gb);
+                mm_argtable_set_addr(at_, 0, sc_qkvzba.gpu_addr);
+                mm_argtable_set_addr(at_, 1, lw.gdn.A_log.gpu_addr);
+                mm_argtable_set_addr(at_, 2, lw.gdn.dt_bias.gpu_addr);
+                mm_argtable_set_addr(at_, 3, gb_addr);
+                mm_argtable_set_addr(at_, 4, gpa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, B, 1, 1, 32, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                if (use_par_conv) {
+                    mm_enc_set_pipeline(ctx_, p_gdn_conv_tail);
+                    mm_argtable_set_addr(at_, 0, sc_qkvzba.gpu_addr);
+                    mm_argtable_set_addr(at_, 1, gdn_conv[gi].gpu_addr);
+                    mm_argtable_set_addr(at_, 2, gpa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, 64, 1, 1, 128, 1, 1);
+                }
+
+                bool use_4dv = (toks_per_slot >= 16u);
+                mm_enc_set_pipeline(ctx_, use_4dv ? p_gdn_rec_4dv : p_gdn_rec);
+                mm_argtable_set_addr(at_, 0, q_addr);
+                mm_argtable_set_addr(at_, 1, k_addr);
+                mm_argtable_set_addr(at_, 2, v_addr);
+                mm_argtable_set_addr(at_, 3, gb_addr);
+                mm_argtable_set_addr(at_, 4, gdn_ssm[gi].gpu_addr);
+                mm_argtable_set_addr(at_, 5, gdn_ssm[gi].gpu_addr);
+                mm_argtable_set_addr(at_, 6, sc_slot_ids.gpu_addr);
+                mm_argtable_set_addr(at_, 7, sc_gdn_y.gpu_addr);
+                mm_argtable_set_addr(at_, 8, gpa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, Qwen36Config::GDN_V_HEADS, use_4dv ? 8u : 32u, B / toks_per_slot, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                mm_enc_set_pipeline(ctx_, p_gdn_ng);
+                mm_argtable_set_addr(at_, 0, sc_gdn_y.gpu_addr);
+                mm_argtable_set_addr(at_, 1, sc_qkvzba.gpu_addr);
+                mm_argtable_set_addr(at_, 2, lw.gdn.norm_w.gpu_addr);
+                mm_argtable_set_addr(at_, 3, sc_attn_out.gpu_addr);
+                mm_argtable_set_addr(at_, 4, gpa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, Qwen36Config::GDN_V_HEADS, B, 1, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                enc_linear(lw.gdn.out_proj, sc_attn_out.gpu_addr, sc_h.gpu_addr, sc_h.gpu_addr, B, 3u, true);
+            } else {
+                int fi = Qwen36Config::fa_idx((int)l);
+                enc_fa_layer(lw.fa, kv_fa_k[fi], kv_fa_v[fi], sc_norm.gpu_addr, sc_h.gpu_addr, B,
+                             is_prefill, start_pos, slot, 0, 0, tree_base_pos, tree_mask_lo, tree_mask_hi);
+            }
+
+            enc_rmsnorm(sc_h.gpu_addr, lw.ffn_norm.gpu_addr, sc_norm.gpu_addr, B);
+            enc_moe_block(lw.moe, sc_norm.gpu_addr, sc_h.gpu_addr, B);
+
+            if (capture_df_taps && W_.dflash.loaded) {
+                for (uint32_t t = 0; t < Qwen36Config::DF_NUM_TAPS; ++t) {
+                    if (Qwen36Config::DF_TAPS[t] == (int)l) {
+                        mm_enc_copy_buf(ctx_, sc_h.buf, sc_h.offset,
+                                        sc_df_cap_h[t].buf, sc_df_cap_h[t].offset,
+                                        (size_t)B * Qwen36Config::H * 2ull);
+                        mm_enc_barrier(ctx_);
+                    }
+                }
+            }
+        }
+
+        if (compute_logits) {
+            uint64_t h_off = sc_h.gpu_addr + (uint64_t)logits_row_off * Qwen36Config::H * 2ull;
+            enc_rmsnorm(h_off, W_.final_norm.gpu_addr, sc_norm.gpu_addr, logits_B);
+            enc_linear(W_.lm_head, sc_norm.gpu_addr, 0, sc_logits.gpu_addr, logits_B, 0u, true);
+            enc_argmax(sc_logits.gpu_addr, logits_B);
+        }
+    }
+
+    void enc_gdn_commit_prefix(uint32_t slot, uint32_t n_commit, uint32_t row_off,
+                               bool use_map = false, uint32_t map_lo = 0u, uint32_t map_hi = 0u) {
+        uint32_t mask = slots_[slot].gdn_buf ? (1u << slot) : 0u;
+        struct {
+            uint32_t B, toks_per_slot, slot, row_off, in_buf_mask, out_buf_mask, max_slots;
+            uint32_t conv_dim, stride_all, conv_stride, ssm_stride;
+            float eps;
+            uint32_t fork_depth, b1_start, row_map_lo, row_map_hi;
+        } gp{n_commit, n_commit, slot, row_off, mask, mask, MAX_SLOTS,
+             Qwen36Config::GDN_CONV_DIM, Qwen36Config::GDN_IN_ALL_DIM,
+             3u * Qwen36Config::GDN_CONV_DIM, Qwen36Config::GDN_V_HEADS * 128u * 128u,
+             Qwen36Config::RMS_EPS, 0u, use_map ? 0xFFFFFFFFu : 0u, map_lo, map_hi};
+        uint64_t gpa = mm_push_constants(ctx_, &gp, sizeof(gp));
+        for (uint32_t gi = 0; gi < Qwen36Config::NUM_GDN_LAYERS; ++gi) {
+            mm_enc_set_pipeline(ctx_, p_gdn_conv_commit);
+            mm_argtable_set_addr(at_, 0, ver_gdn_x[gi].gpu_addr);
+            mm_argtable_set_addr(at_, 1, gdn_conv[gi].gpu_addr);
+            mm_argtable_set_addr(at_, 2, gpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 64, 1, 1, 128, 1, 1);
+
+            mm_enc_set_pipeline(ctx_, p_gdn_rec);
+            mm_argtable_set_addr(at_, 0, ver_gdn_q[gi].gpu_addr);
+            mm_argtable_set_addr(at_, 1, ver_gdn_k[gi].gpu_addr);
+            mm_argtable_set_addr(at_, 2, ver_gdn_v[gi].gpu_addr);
+            mm_argtable_set_addr(at_, 3, ver_gdn_gb[gi].gpu_addr);
+            mm_argtable_set_addr(at_, 4, gdn_ssm[gi].gpu_addr);
+            mm_argtable_set_addr(at_, 5, gdn_ssm[gi].gpu_addr);
+            mm_argtable_set_addr(at_, 6, sc_slot_ids.gpu_addr);
+            mm_argtable_set_addr(at_, 7, 0ull);
+            mm_argtable_set_addr(at_, 8, gpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, Qwen36Config::GDN_V_HEADS, 32, 1, 128, 1, 1);
+        }
+        mm_enc_barrier(ctx_);
+    }
+
+    // ---- DFlash2 Ingest & Draft Helpers (Q4_0 + Parallel K/V + Batched Multi-Slot Ingest!) ----
+    void enc_dflash_ingest(uint32_t slot, uint32_t row_off, uint32_t count, uint32_t start_pos) {
+        if (count == 0 || !W_.dflash.loaded) return;
+        constexpr uint32_t H = Qwen36Config::H;
+        const auto& DF = W_.dflash;
+        {
+            struct { uint32_t B, H; } cp{count, H};
+            mm_enc_set_pipeline(ctx_, p_df_concat8);
+            for (uint32_t t = 0; t < Qwen36Config::DF_NUM_TAPS; ++t)
+                mm_argtable_set_addr(at_, t, sc_df_cap_h[t].gpu_addr + (uint64_t)row_off * H * 2ull);
+            mm_argtable_set_addr(at_, 8, sc_df_concat.gpu_addr);
+            mm_argtable_set_addr(at_, 9, mm_push_constants(ctx_, &cp, sizeof(cp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, count, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+        enc_q4_linear(sc_df_concat.gpu_addr, DF.fc_w, 0, sc_df_ctx_proj.gpu_addr, count, 1u, true);
+        enc_rmsnorm(sc_df_ctx_proj.gpu_addr, DF.hidden_norm.gpu_addr, sc_df_ctx_norm.gpu_addr, count, H);
+
+        uint64_t df_kv_stride = (uint64_t)DF_RING * Qwen36Config::DF_KV_HEADS * Qwen36Config::DF_HEAD_DIM;
+        for (uint32_t l = 0; l < Qwen36Config::DF_LAYERS; ++l) {
+            const auto& DL = DF.layers[l];
+            uint64_t k_ring = df_k_ring[l].gpu_addr + (uint64_t)slot * df_kv_stride * 2ull;
+            uint64_t v_ring = df_v_ring[l].gpu_addr + (uint64_t)slot * df_kv_stride * 2ull;
+            enc_q4_linear(sc_df_ctx_norm.gpu_addr, DL.k_proj, 0, sc_df_ctx_kv.gpu_addr, count, 1u, false);
+            enc_q4_linear(sc_df_ctx_norm.gpu_addr, DL.v_proj, 0, sc_df_ctx_v.gpu_addr,  count, 1u, true);
+            {
+                struct { uint32_t B, n_heads, start_pos, write_kv, ring_cap; float eps, rope_theta; } hp{
+                    count, Qwen36Config::DF_KV_HEADS, start_pos, 1u, DF_RING, Qwen36Config::RMS_EPS, Qwen36Config::ROPE_THETA};
+                uint64_t hpa = mm_push_constants(ctx_, &hp, sizeof(hp));
+                mm_enc_set_pipeline(ctx_, p_df_qk_prep);
+                mm_argtable_set_addr(at_, 0, sc_df_ctx_kv.gpu_addr);
+                mm_argtable_set_addr(at_, 1, DL.k_norm.gpu_addr);
+                mm_argtable_set_addr(at_, 2, k_ring);
+                mm_argtable_set_addr(at_, 3, hpa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, Qwen36Config::DF_KV_HEADS, count, 1, 128, 1, 1);
+
+                mm_enc_set_pipeline(ctx_, p_df_v_ring);
+                mm_argtable_set_addr(at_, 0, sc_df_ctx_v.gpu_addr);
+                mm_argtable_set_addr(at_, 1, v_ring);
+                mm_argtable_set_addr(at_, 2, hpa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, Qwen36Config::DF_KV_HEADS, count, 1, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+        }
+    }
+
+    void enc_fa_tree_copy(uint32_t slot, uint32_t src_pos, uint32_t dst_pos, uint32_t cnt) {
+        if (cnt == 0u || src_pos == dst_pos) return;
+        size_t slot_stride_b = (size_t)Qwen36Config::FA_KV_HEADS * max_ctx_ * Qwen36Config::FA_HEAD_DIM * 2ull;
+        size_t head_stride_b = (size_t)max_ctx_ * Qwen36Config::FA_HEAD_DIM * 2ull;
+        size_t row_b = (size_t)Qwen36Config::FA_HEAD_DIM * 2ull;
+        size_t copy_b = (size_t)cnt * row_b;
+        // Stage through sc_qkvzba scratch to be 100% overlap-safe across all 10 FA layers!
+        size_t stg_off = 0;
+        for (uint32_t fi = 0; fi < Qwen36Config::NUM_FA_LAYERS; ++fi) {
+            for (uint32_t h = 0; h < Qwen36Config::FA_KV_HEADS; ++h) {
+                size_t sb = slot * slot_stride_b + h * head_stride_b + (size_t)src_pos * row_b;
+                mm_enc_copy_buf(ctx_, kv_fa_k[fi].buf, kv_fa_k[fi].offset + sb, sc_qkvzba.buf, sc_qkvzba.offset + stg_off, copy_b);
+                stg_off += copy_b;
+                mm_enc_copy_buf(ctx_, kv_fa_v[fi].buf, kv_fa_v[fi].offset + sb, sc_qkvzba.buf, sc_qkvzba.offset + stg_off, copy_b);
+                stg_off += copy_b;
+            }
+        }
+        mm_enc_barrier(ctx_);
+        stg_off = 0;
+        for (uint32_t fi = 0; fi < Qwen36Config::NUM_FA_LAYERS; ++fi) {
+            for (uint32_t h = 0; h < Qwen36Config::FA_KV_HEADS; ++h) {
+                size_t db = slot * slot_stride_b + h * head_stride_b + (size_t)dst_pos * row_b;
+                mm_enc_copy_buf(ctx_, sc_qkvzba.buf, sc_qkvzba.offset + stg_off, kv_fa_k[fi].buf, kv_fa_k[fi].offset + db, copy_b);
+                stg_off += copy_b;
+                mm_enc_copy_buf(ctx_, sc_qkvzba.buf, sc_qkvzba.offset + stg_off, kv_fa_v[fi].buf, kv_fa_v[fi].offset + db, copy_b);
+                stg_off += copy_b;
+            }
+        }
+        mm_enc_barrier(ctx_);
+    }
+
+    void enc_flush_all_pending() {
+        uint32_t n_df_slots = 0, tot_df = 0, single_slot = 0;
+        bool any_df_map = false;
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+            if (slots_[s].pending_fa_copy_cnt > 0) {
+                enc_fa_tree_copy(s, slots_[s].pending_fa_src_pos, slots_[s].pending_fa_dst_pos, slots_[s].pending_fa_copy_cnt);
+                slots_[s].pending_fa_copy_cnt = 0;
+            }
+            if (slots_[s].pending_gdn_commit > 0) {
+                enc_gdn_commit_prefix(s, slots_[s].pending_gdn_commit, slots_[s].pending_gdn_row_off,
+                                      slots_[s].pending_gdn_use_map, slots_[s].pending_gdn_map_lo, slots_[s].pending_gdn_map_hi);
+                slots_[s].pending_gdn_commit = 0;
+                slots_[s].pending_gdn_use_map = false;
+            }
+            if (slots_[s].pending_df_cnt > 0 && W_.dflash.loaded) {
+                n_df_slots++;
+                tot_df += slots_[s].pending_df_cnt;
+                single_slot = s;
+                if (slots_[s].pending_df_use_map) any_df_map = true;
+            }
+        }
+        if (tot_df == 0 || !W_.dflash.loaded) return;
+        if (n_df_slots == 1 && !any_df_map) {
+            enc_dflash_ingest(single_slot, slots_[single_slot].pending_df_row_off,
+                              slots_[single_slot].pending_df_cnt, slots_[single_slot].pending_df_pos);
+            slots_[single_slot].pending_df_cnt = 0;
+            return;
+        }
+        uint32_t* p_src  = (uint32_t*)sc_df_ing_src.cpu_ptr;
+        uint32_t* p_slot = (uint32_t*)sc_df_ing_slot.cpu_ptr;
+        uint32_t* p_pos  = (uint32_t*)sc_df_ing_pos.cpu_ptr;
+        uint32_t idx = 0;
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+            uint32_t cnt = slots_[s].pending_df_cnt;
+            if (cnt == 0) continue;
+            for (uint32_t j = 0; j < cnt; ++j) {
+                p_src[idx]  = slots_[s].pending_df_use_map ? slots_[s].pending_df_rows[j] : (slots_[s].pending_df_row_off + j);
+                p_slot[idx] = s;
+                p_pos[idx]  = slots_[s].pending_df_pos + j;
+                ++idx;
+            }
+            slots_[s].pending_df_cnt = 0;
+            slots_[s].pending_df_use_map = false;
+        }
+        constexpr uint32_t H = Qwen36Config::H;
+        const auto& DF = W_.dflash;
+        {
+            struct { uint32_t B, H; } cp{tot_df, H};
+            mm_enc_set_pipeline(ctx_, p_df_concat8_gath);
+            for (uint32_t t = 0; t < Qwen36Config::DF_NUM_TAPS; ++t)
+                mm_argtable_set_addr(at_, t, sc_df_cap_h[t].gpu_addr);
+            mm_argtable_set_addr(at_, 8, sc_df_ing_src.gpu_addr);
+            mm_argtable_set_addr(at_, 9, sc_df_concat.gpu_addr);
+            mm_argtable_set_addr(at_, 10, mm_push_constants(ctx_, &cp, sizeof(cp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, tot_df, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+        enc_q4_linear(sc_df_concat.gpu_addr, DF.fc_w, 0, sc_df_ctx_proj.gpu_addr, tot_df, 1u, true);
+        enc_rmsnorm(sc_df_ctx_proj.gpu_addr, DF.hidden_norm.gpu_addr, sc_df_ctx_norm.gpu_addr, tot_df, H);
+
+        uint32_t df_kv_stride = DF_RING * Qwen36Config::DF_KV_HEADS * Qwen36Config::DF_HEAD_DIM;
+        struct { uint32_t B, n_heads, ring_cap, kv_stride; float eps, rope_theta; } sp{
+            tot_df, Qwen36Config::DF_KV_HEADS, DF_RING, df_kv_stride, Qwen36Config::RMS_EPS, Qwen36Config::ROPE_THETA};
+        uint64_t spa = mm_push_constants(ctx_, &sp, sizeof(sp));
+        for (uint32_t l = 0; l < Qwen36Config::DF_LAYERS; ++l) {
+            const auto& DL = DF.layers[l];
+            enc_q4_linear(sc_df_ctx_norm.gpu_addr, DL.k_proj, 0, sc_df_ctx_kv.gpu_addr, tot_df, 1u, false);
+            enc_q4_linear(sc_df_ctx_norm.gpu_addr, DL.v_proj, 0, sc_df_ctx_v.gpu_addr,  tot_df, 1u, true);
+
+            mm_enc_set_pipeline(ctx_, p_df_k_scatter);
+            mm_argtable_set_addr(at_, 0, sc_df_ctx_kv.gpu_addr);
+            mm_argtable_set_addr(at_, 1, DL.k_norm.gpu_addr);
+            mm_argtable_set_addr(at_, 2, sc_df_ing_slot.gpu_addr);
+            mm_argtable_set_addr(at_, 3, sc_df_ing_pos.gpu_addr);
+            mm_argtable_set_addr(at_, 4, df_k_ring[l].gpu_addr);
+            mm_argtable_set_addr(at_, 5, spa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, Qwen36Config::DF_KV_HEADS, tot_df, 1, 128, 1, 1);
+
+            mm_enc_set_pipeline(ctx_, p_df_v_scatter);
+            mm_argtable_set_addr(at_, 0, sc_df_ctx_v.gpu_addr);
+            mm_argtable_set_addr(at_, 1, sc_df_ing_slot.gpu_addr);
+            mm_argtable_set_addr(at_, 2, sc_df_ing_pos.gpu_addr);
+            mm_argtable_set_addr(at_, 3, df_v_ring[l].gpu_addr);
+            mm_argtable_set_addr(at_, 4, spa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, Qwen36Config::DF_KV_HEADS, tot_df, 1, 128, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+    }
+
+    void flush_slot_pending(uint32_t slot) {
+        auto& sm = slots_[slot];
+        if (sm.pending_fa_copy_cnt == 0 && sm.pending_gdn_commit == 0 && sm.pending_df_cnt == 0 && sm.pending_mtp_cnt == 0) return;
+        if (sm.pending_mtp_cnt > 0) {
+            int32_t* rt = (int32_t*)sc_mtp_ref_toks.cpu_ptr;
+            int32_t* rs = (int32_t*)sc_mtp_ref_slots.cpu_ptr;
+            uint32_t* rp = (uint32_t*)sc_mtp_ref_pos.cpu_ptr;
+            for (uint32_t i = 0; i < sm.pending_mtp_cnt; ++i) {
+                rt[i] = sm.pending_mtp_toks[i]; rs[i] = (int32_t)slot; rp[i] = sm.pending_mtp_pos[i];
+            }
+            std::memcpy(sc_mtp_ref_h.cpu_ptr, slot_mtp_ref_h[slot].cpu_ptr, (size_t)sm.pending_mtp_cnt * Qwen36Config::H * 2ull);
+        }
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        if (sm.pending_fa_copy_cnt > 0) {
+            enc_fa_tree_copy(slot, sm.pending_fa_src_pos, sm.pending_fa_dst_pos, sm.pending_fa_copy_cnt);
+            sm.pending_fa_copy_cnt = 0;
+        }
+        if (sm.pending_gdn_commit > 0) {
+            enc_gdn_commit_prefix(slot, sm.pending_gdn_commit, sm.pending_gdn_row_off,
+                                  sm.pending_gdn_use_map, sm.pending_gdn_map_lo, sm.pending_gdn_map_hi);
+            sm.pending_gdn_commit = 0;
+            sm.pending_gdn_use_map = false;
+        }
+        if (sm.pending_df_cnt > 0 && W_.dflash.loaded) {
+            if (!sm.pending_df_use_map) {
+                enc_dflash_ingest(slot, sm.pending_df_row_off, sm.pending_df_cnt, sm.pending_df_pos);
+                sm.pending_df_cnt = 0;
+            } else {
+                uint32_t tot_df = sm.pending_df_cnt;
+                uint32_t* p_src  = (uint32_t*)sc_df_ing_src.cpu_ptr;
+                uint32_t* p_slot = (uint32_t*)sc_df_ing_slot.cpu_ptr;
+                uint32_t* p_pos  = (uint32_t*)sc_df_ing_pos.cpu_ptr;
+                for (uint32_t j = 0; j < tot_df; ++j) {
+                    p_src[j] = sm.pending_df_rows[j];
+                    p_slot[j] = slot;
+                    p_pos[j] = sm.pending_df_pos + j;
+                }
+                sm.pending_df_cnt = 0;
+                sm.pending_df_use_map = false;
+                constexpr uint32_t H = Qwen36Config::H;
+                const auto& DF = W_.dflash;
+                {
+                    struct { uint32_t B, H; } cp{tot_df, H};
+                    mm_enc_set_pipeline(ctx_, p_df_concat8_gath);
+                    for (uint32_t t = 0; t < Qwen36Config::DF_NUM_TAPS; ++t)
+                        mm_argtable_set_addr(at_, t, sc_df_cap_h[t].gpu_addr);
+                    mm_argtable_set_addr(at_, 8, sc_df_ing_src.gpu_addr);
+                    mm_argtable_set_addr(at_, 9, sc_df_concat.gpu_addr);
+                    mm_argtable_set_addr(at_, 10, mm_push_constants(ctx_, &cp, sizeof(cp)));
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, tot_df, 1, 1, 256, 1, 1);
+                    mm_enc_barrier(ctx_);
+                }
+                enc_q4_linear(sc_df_concat.gpu_addr, DF.fc_w, 0, sc_df_ctx_proj.gpu_addr, tot_df, 1u, true);
+                enc_rmsnorm(sc_df_ctx_proj.gpu_addr, DF.hidden_norm.gpu_addr, sc_df_ctx_norm.gpu_addr, tot_df, H);
+                uint32_t df_kv_stride = DF_RING * Qwen36Config::DF_KV_HEADS * Qwen36Config::DF_HEAD_DIM;
+                struct { uint32_t B, n_heads, ring_cap, kv_stride; float eps, rope_theta; } sp{
+                    tot_df, Qwen36Config::DF_KV_HEADS, DF_RING, df_kv_stride, Qwen36Config::RMS_EPS, Qwen36Config::ROPE_THETA};
+                uint64_t spa = mm_push_constants(ctx_, &sp, sizeof(sp));
+                for (uint32_t l = 0; l < Qwen36Config::DF_LAYERS; ++l) {
+                    const auto& DL = DF.layers[l];
+                    enc_q4_linear(sc_df_ctx_norm.gpu_addr, DL.k_proj, 0, sc_df_ctx_kv.gpu_addr, tot_df, 1u, false);
+                    enc_q4_linear(sc_df_ctx_norm.gpu_addr, DL.v_proj, 0, sc_df_ctx_v.gpu_addr,  tot_df, 1u, true);
+                    mm_enc_set_pipeline(ctx_, p_df_k_scatter);
+                    mm_argtable_set_addr(at_, 0, sc_df_ctx_kv.gpu_addr); mm_argtable_set_addr(at_, 1, DL.k_norm.gpu_addr);
+                    mm_argtable_set_addr(at_, 2, sc_df_ing_slot.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_ing_pos.gpu_addr);
+                    mm_argtable_set_addr(at_, 4, df_k_ring[l].gpu_addr); mm_argtable_set_addr(at_, 5, spa);
+                    mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, Qwen36Config::DF_KV_HEADS, tot_df, 1, 128, 1, 1);
+                    mm_enc_set_pipeline(ctx_, p_df_v_scatter);
+                    mm_argtable_set_addr(at_, 0, sc_df_ctx_v.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_ing_slot.gpu_addr);
+                    mm_argtable_set_addr(at_, 2, sc_df_ing_pos.gpu_addr); mm_argtable_set_addr(at_, 3, df_v_ring[l].gpu_addr);
+                    mm_argtable_set_addr(at_, 4, spa);
+                    mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, Qwen36Config::DF_KV_HEADS, tot_df, 1, 128, 1, 1);
+                    mm_enc_barrier(ctx_);
+                }
+            }
+        }
+        if (sm.pending_mtp_cnt > 0) {
+            enc_mtp_step(sc_mtp_ref_h.gpu_addr, sm.pending_mtp_cnt, false, sm.pending_mtp_pos[0], slot, false,
+                         sc_mtp_ref_toks.gpu_addr, sc_mtp_ref_pos.gpu_addr, false, 0, sc_mtp_ref_slots.gpu_addr);
+            sm.pending_mtp_cnt = 0;
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+    }
+
+    void dflash2_draft_block(uint32_t slot, int32_t anchor_tok, uint32_t start_pos) {
+        constexpr uint32_t BS = Qwen36Config::DF_BLOCK;
+        constexpr uint32_t K  = BS - 1u;
+        constexpr uint32_t H  = Qwen36Config::H;
+        const auto& DF = W_.dflash;
+        uint64_t df_kv_stride = (uint64_t)DF_RING * Qwen36Config::DF_KV_HEADS * Qwen36Config::DF_HEAD_DIM;
+
+        int32_t* dtok = (int32_t*)sc_df_toks.cpu_ptr;
+        dtok[0] = anchor_tok;
+        for (uint32_t i = 1; i < BS; ++i) dtok[i] = Qwen36Config::DF_MASK_TOKEN;
+
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        enc_flush_all_pending();
+        enc_embed(sc_df_toks.gpu_addr, sc_df_res.gpu_addr, BS);
+
+        struct DraftConvP { uint32_t B, H, group_size, num_groups, block_size, side, has_norm; float eps; };
+        for (uint32_t l = 0; l < Qwen36Config::DF_LAYERS; ++l) {
+            const auto& DL = DF.layers[l];
+            uint64_t k_ring = df_k_ring[l].gpu_addr + (uint64_t)slot * df_kv_stride * 2ull;
+            uint64_t v_ring = df_v_ring[l].gpu_addr + (uint64_t)slot * df_kv_stride * 2ull;
+
+            if (l == 0) {
+                enc_rmsnorm(sc_df_res.gpu_addr, DL.input_norm.gpu_addr, sc_df_norm.gpu_addr, BS, H);
+            } else {
+                const auto& PL = DF.layers[l - 1];
+                DraftConvP cp{BS, H, Qwen36Config::DF_CONV_GROUP, Qwen36Config::DF_CONV_GROUPS, BS, 1u, 1u, Qwen36Config::RMS_EPS};
+                mm_enc_set_pipeline(ctx_, p_df_conv_fin);
+                mm_argtable_set_addr(at_, 0, sc_df_branch.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_cproj.gpu_addr);
+                mm_argtable_set_addr(at_, 2, PL.mlp_conv_base.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_res.gpu_addr);
+                mm_argtable_set_addr(at_, 4, DL.input_norm.gpu_addr); mm_argtable_set_addr(at_, 5, sc_df_res.gpu_addr);
+                mm_argtable_set_addr(at_, 6, sc_df_norm.gpu_addr); mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &cp, sizeof(cp)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, BS, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+
+            enc_bf16_linear(sc_df_norm.gpu_addr, DL.attn_conv_proj.gpu_addr, 0, sc_df_cproj.gpu_addr, BS, Qwen36Config::DF_CONV_PROJ, H, 1u, true);
+            {
+                DraftConvP cp{BS, H, Qwen36Config::DF_CONV_GROUP, Qwen36Config::DF_CONV_GROUPS, BS, 0u, 0u, Qwen36Config::RMS_EPS};
+                mm_enc_set_pipeline(ctx_, p_df_conv_prep);
+                mm_argtable_set_addr(at_, 0, sc_df_norm.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_cproj.gpu_addr);
+                mm_argtable_set_addr(at_, 2, DL.attn_conv_base.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_cout.gpu_addr);
+                mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &cp, sizeof(cp)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, BS, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+
+            enc_q4_linear(sc_df_cout.gpu_addr, DL.qkv_proj, 0, sc_df_qkv.gpu_addr, BS, 1u, true);
+            {
+                struct { uint32_t B, start_pos, use_pos_arr; float eps, rope_theta; } qkvp{
+                    BS, start_pos, 0u, Qwen36Config::RMS_EPS, Qwen36Config::ROPE_THETA};
+                mm_enc_set_pipeline(ctx_, p_df_qkv_prep);
+                mm_argtable_set_addr(at_, 0, sc_df_qkv.gpu_addr); mm_argtable_set_addr(at_, 1, DL.q_norm.gpu_addr);
+                mm_argtable_set_addr(at_, 2, DL.k_norm.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_pos_ids.gpu_addr);
+                mm_argtable_set_addr(at_, 4, sc_df_q_rot.gpu_addr); mm_argtable_set_addr(at_, 5, sc_df_k_rot.gpu_addr);
+                mm_argtable_set_addr(at_, 6, sc_df_v.gpu_addr); mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &qkvp, sizeof(qkvp)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, 48, BS, 1, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+            {
+                uint32_t eff_win = std::min<uint32_t>(Qwen36Config::DF_WINDOW,
+                    (start_pos >= slots_[slot].df_start) ? (start_pos - slots_[slot].df_start + BS) : BS);
+                struct { uint32_t q_len, ctx_end, window, ring_cap; float scale; } ap{
+                    BS, start_pos, eff_win, DF_RING, 1.0f / std::sqrt(128.0f)};
+                mm_enc_set_pipeline(ctx_, p_df_sdpa);
+                mm_argtable_set_addr(at_, 0, sc_df_q_rot.gpu_addr); mm_argtable_set_addr(at_, 1, k_ring);
+                mm_argtable_set_addr(at_, 2, v_ring); mm_argtable_set_addr(at_, 3, sc_df_k_rot.gpu_addr);
+                mm_argtable_set_addr(at_, 4, sc_df_v.gpu_addr); mm_argtable_set_addr(at_, 5, sc_df_aout.gpu_addr);
+                mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, Qwen36Config::DF_Q_HEADS, BS, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+
+            enc_q4_linear(sc_df_aout.gpu_addr, DL.o_proj, 0, sc_df_branch.gpu_addr, BS, 1u, true);
+            {
+                DraftConvP cp{BS, H, Qwen36Config::DF_CONV_GROUP, Qwen36Config::DF_CONV_GROUPS, BS, 1u, 1u, Qwen36Config::RMS_EPS};
+                mm_enc_set_pipeline(ctx_, p_df_conv_fin);
+                mm_argtable_set_addr(at_, 0, sc_df_branch.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_cproj.gpu_addr);
+                mm_argtable_set_addr(at_, 2, DL.attn_conv_base.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_res.gpu_addr);
+                mm_argtable_set_addr(at_, 4, DL.post_norm.gpu_addr); mm_argtable_set_addr(at_, 5, sc_df_res.gpu_addr);
+                mm_argtable_set_addr(at_, 6, sc_df_norm.gpu_addr); mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &cp, sizeof(cp)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, BS, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+
+            enc_bf16_linear(sc_df_norm.gpu_addr, DL.mlp_conv_proj.gpu_addr, 0, sc_df_cproj.gpu_addr, BS, Qwen36Config::DF_CONV_PROJ, H, 1u, true);
+            {
+                DraftConvP cp{BS, H, Qwen36Config::DF_CONV_GROUP, Qwen36Config::DF_CONV_GROUPS, BS, 0u, 0u, Qwen36Config::RMS_EPS};
+                mm_enc_set_pipeline(ctx_, p_df_conv_prep);
+                mm_argtable_set_addr(at_, 0, sc_df_norm.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_cproj.gpu_addr);
+                mm_argtable_set_addr(at_, 2, DL.mlp_conv_base.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_cout.gpu_addr);
+                mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &cp, sizeof(cp)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, BS, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+            enc_q4_gu_silu(sc_df_cout.gpu_addr, DL.gate_up_proj, DL.gate_proj, DL.up_proj, sc_df_mlp.gpu_addr, BS);
+            enc_q4_linear(sc_df_mlp.gpu_addr, DL.down_proj, 0, sc_df_branch.gpu_addr, BS, 1u, true);
+        }
+
+        {
+            const auto& LL = DF.layers[Qwen36Config::DF_LAYERS - 1];
+            DraftConvP cp{BS, H, Qwen36Config::DF_CONV_GROUP, Qwen36Config::DF_CONV_GROUPS, BS, 1u, 1u, Qwen36Config::RMS_EPS};
+            mm_enc_set_pipeline(ctx_, p_df_conv_fin);
+            mm_argtable_set_addr(at_, 0, sc_df_branch.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_cproj.gpu_addr);
+            mm_argtable_set_addr(at_, 2, LL.mlp_conv_base.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_res.gpu_addr);
+            mm_argtable_set_addr(at_, 4, DF.final_norm.gpu_addr); mm_argtable_set_addr(at_, 5, sc_df_res.gpu_addr);
+            mm_argtable_set_addr(at_, 6, sc_df_norm.gpu_addr); mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &cp, sizeof(cp)));
+            mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, BS, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+
+        uint64_t pred_h = sc_df_norm.gpu_addr + (uint64_t)H * 2ull;
+        bool pruned = (df_prune_v_ > 0 && df_prune_v_ < Qwen36Config::VOCAB_SIZE - 320u);
+        uint32_t v_eff = pruned ? (df_prune_v_ + 320u) : Qwen36Config::VOCAB_SIZE;
+        if (pruned) {
+            struct { uint32_t M, V_head, V_tail, V_tail_off, K; } plp{K, df_prune_v_, 320u, Qwen36Config::VOCAB_SIZE - 320u, H};
+            mm_enc_set_pipeline(ctx_, p_draft_lm_nax_m8);
+            mm_argtable_set_addr(at_, 0, pred_h);
+            mm_argtable_set_addr(at_, 1, W_.lm_head.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, W_.lm_head.s.gpu_addr);
+            mm_argtable_set_addr(at_, 3, W_.lm_head.b.gpu_addr);
+            mm_argtable_set_addr(at_, 4, sc_df_logits.gpu_addr);
+            mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &plp, sizeof(plp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, (v_eff + 31u) >> 5, 1, 1, 128, 1, 1);
+        } else {
+            enc_linear(W_.lm_head, pred_h, 0, sc_df_logits.gpu_addr, K, 0u, false);
+        }
+        enc_bf16_linear(pred_h, DF.sel_hidden_proj.gpu_addr, 0, sc_df_sel_h.gpu_addr, K, Qwen36Config::DF_SEL_RANK, H, 1u, true);
+
+        {
+            uint32_t chunks = (v_eff + 1023u) / 1024u;
+            struct { uint32_t B, V, chunks; } tp{K, v_eff, chunks};
+            uint64_t tpa = mm_push_constants(ctx_, &tp, sizeof(tp));
+            mm_enc_set_pipeline(ctx_, p_topk16_s1);
+            mm_argtable_set_addr(at_, 0, sc_df_logits.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_topk_pv.gpu_addr);
+            mm_argtable_set_addr(at_, 2, sc_df_topk_pi.gpu_addr); mm_argtable_set_addr(at_, 3, tpa);
+            mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, chunks, K, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            mm_enc_set_pipeline(ctx_, p_topk16_s2);
+            mm_argtable_set_addr(at_, 0, sc_df_topk_pv.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_topk_pi.gpu_addr);
+            mm_argtable_set_addr(at_, 2, sc_df_topk_val.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_topk_id.gpu_addr);
+            mm_argtable_set_addr(at_, 4, tpa);
+            mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, K, 1, 1, 256, 1, 1);
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+        if (pruned) {
+            int32_t* ids = (int32_t*)sc_df_topk_id.cpu_ptr;
+            uint32_t v_tail_off = Qwen36Config::VOCAB_SIZE - 320u;
+            for (uint32_t i = 0; i < K * 16u; ++i) {
+                if ((uint32_t)ids[i] >= df_prune_v_) ids[i] = (int32_t)(v_tail_off + ((uint32_t)ids[i] - df_prune_v_));
+            }
+        }
+    }
+
+    void dflash2_draft_batch(const int32_t* slots, const int32_t* anchor_toks,
+                             const uint32_t* starts, uint32_t B_streams) {
+        constexpr uint32_t BS = Qwen36Config::DF_BLOCK;
+        constexpr uint32_t K  = BS - 1u;
+        constexpr uint32_t H  = Qwen36Config::H;
+        const auto& DF = W_.dflash;
+        uint32_t B_tot = B_streams * BS;
+        uint32_t K_tot = B_streams * K;
+        uint32_t df_kv_stride = DF_RING * Qwen36Config::DF_KV_HEADS * Qwen36Config::DF_HEAD_DIM;
+
+        int32_t* dtok = (int32_t*)sc_df_toks.cpu_ptr;
+        uint32_t* pos_p = (uint32_t*)sc_df_pos_ids.cpu_ptr;
+        int32_t* sl_p   = (int32_t*)sc_df_stream_slots.cpu_ptr;
+        uint32_t* ce_p  = (uint32_t*)sc_df_ctx_ends.cpu_ptr;
+        uint32_t* cs_p  = (uint32_t*)sc_df_ctx_starts.cpu_ptr;
+        for (uint32_t s = 0; s < B_streams; ++s) {
+            sl_p[s] = slots[s]; ce_p[s] = starts[s]; cs_p[s] = slots_[slots[s]].df_start;
+            dtok[s * BS] = anchor_toks[s];
+            pos_p[s * BS] = starts[s];
+            for (uint32_t i = 1; i < BS; ++i) {
+                dtok[s * BS + i] = Qwen36Config::DF_MASK_TOKEN;
+                pos_p[s * BS + i] = starts[s] + i;
+            }
+        }
+
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        enc_flush_all_pending();
+        enc_embed(sc_df_toks.gpu_addr, sc_df_res.gpu_addr, B_tot);
+
+        struct DraftConvP { uint32_t B, H, group_size, num_groups, block_size, side, has_norm; float eps; };
+        for (uint32_t l = 0; l < Qwen36Config::DF_LAYERS; ++l) {
+            const auto& DL = DF.layers[l];
+            if (l == 0) {
+                enc_rmsnorm(sc_df_res.gpu_addr, DL.input_norm.gpu_addr, sc_df_norm.gpu_addr, B_tot, H);
+            } else {
+                const auto& PL = DF.layers[l - 1];
+                DraftConvP cp{B_tot, H, Qwen36Config::DF_CONV_GROUP, Qwen36Config::DF_CONV_GROUPS, BS, 1u, 1u, Qwen36Config::RMS_EPS};
+                mm_enc_set_pipeline(ctx_, p_df_conv_fin);
+                mm_argtable_set_addr(at_, 0, sc_df_branch.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_cproj.gpu_addr);
+                mm_argtable_set_addr(at_, 2, PL.mlp_conv_base.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_res.gpu_addr);
+                mm_argtable_set_addr(at_, 4, DL.input_norm.gpu_addr); mm_argtable_set_addr(at_, 5, sc_df_res.gpu_addr);
+                mm_argtable_set_addr(at_, 6, sc_df_norm.gpu_addr); mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &cp, sizeof(cp)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, B_tot, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+
+            enc_bf16_linear(sc_df_norm.gpu_addr, DL.attn_conv_proj.gpu_addr, 0, sc_df_cproj.gpu_addr, B_tot, Qwen36Config::DF_CONV_PROJ, H, 1u, true);
+            {
+                DraftConvP cp{B_tot, H, Qwen36Config::DF_CONV_GROUP, Qwen36Config::DF_CONV_GROUPS, BS, 0u, 0u, Qwen36Config::RMS_EPS};
+                mm_enc_set_pipeline(ctx_, p_df_conv_prep);
+                mm_argtable_set_addr(at_, 0, sc_df_norm.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_cproj.gpu_addr);
+                mm_argtable_set_addr(at_, 2, DL.attn_conv_base.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_cout.gpu_addr);
+                mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &cp, sizeof(cp)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, B_tot, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+
+            enc_q4_linear(sc_df_cout.gpu_addr, DL.qkv_proj, 0, sc_df_qkv.gpu_addr, B_tot, 1u, true);
+            {
+                struct { uint32_t B, start_pos, use_pos_arr; float eps, rope_theta; } qkvp{
+                    B_tot, 0u, 1u, Qwen36Config::RMS_EPS, Qwen36Config::ROPE_THETA};
+                mm_enc_set_pipeline(ctx_, p_df_qkv_prep);
+                mm_argtable_set_addr(at_, 0, sc_df_qkv.gpu_addr); mm_argtable_set_addr(at_, 1, DL.q_norm.gpu_addr);
+                mm_argtable_set_addr(at_, 2, DL.k_norm.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_pos_ids.gpu_addr);
+                mm_argtable_set_addr(at_, 4, sc_df_q_rot.gpu_addr); mm_argtable_set_addr(at_, 5, sc_df_k_rot.gpu_addr);
+                mm_argtable_set_addr(at_, 6, sc_df_v.gpu_addr); mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &qkvp, sizeof(qkvp)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, 48, B_tot, 1, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+            {
+                struct { uint32_t B_streams, block_size, window, ring_cap, kv_stride; float scale; } ap{
+                    B_streams, BS, Qwen36Config::DF_WINDOW, DF_RING, df_kv_stride, 1.0f / std::sqrt(128.0f)};
+                mm_enc_set_pipeline(ctx_, p_df_sdpa_batch);
+                mm_argtable_set_addr(at_, 0, sc_df_q_rot.gpu_addr); mm_argtable_set_addr(at_, 1, df_k_ring[l].gpu_addr);
+                mm_argtable_set_addr(at_, 2, df_v_ring[l].gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_k_rot.gpu_addr);
+                mm_argtable_set_addr(at_, 4, sc_df_v.gpu_addr); mm_argtable_set_addr(at_, 5, sc_df_stream_slots.gpu_addr);
+                mm_argtable_set_addr(at_, 6, sc_df_ctx_ends.gpu_addr); mm_argtable_set_addr(at_, 7, sc_df_ctx_starts.gpu_addr);
+                mm_argtable_set_addr(at_, 8, sc_df_aout.gpu_addr); mm_argtable_set_addr(at_, 9, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, Qwen36Config::DF_Q_HEADS, B_tot, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+
+            enc_q4_linear(sc_df_aout.gpu_addr, DL.o_proj, 0, sc_df_branch.gpu_addr, B_tot, 1u, true);
+            {
+                DraftConvP cp{B_tot, H, Qwen36Config::DF_CONV_GROUP, Qwen36Config::DF_CONV_GROUPS, BS, 1u, 1u, Qwen36Config::RMS_EPS};
+                mm_enc_set_pipeline(ctx_, p_df_conv_fin);
+                mm_argtable_set_addr(at_, 0, sc_df_branch.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_cproj.gpu_addr);
+                mm_argtable_set_addr(at_, 2, DL.attn_conv_base.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_res.gpu_addr);
+                mm_argtable_set_addr(at_, 4, DL.post_norm.gpu_addr); mm_argtable_set_addr(at_, 5, sc_df_res.gpu_addr);
+                mm_argtable_set_addr(at_, 6, sc_df_norm.gpu_addr); mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &cp, sizeof(cp)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, B_tot, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+
+            enc_bf16_linear(sc_df_norm.gpu_addr, DL.mlp_conv_proj.gpu_addr, 0, sc_df_cproj.gpu_addr, B_tot, Qwen36Config::DF_CONV_PROJ, H, 1u, true);
+            {
+                DraftConvP cp{B_tot, H, Qwen36Config::DF_CONV_GROUP, Qwen36Config::DF_CONV_GROUPS, BS, 0u, 0u, Qwen36Config::RMS_EPS};
+                mm_enc_set_pipeline(ctx_, p_df_conv_prep);
+                mm_argtable_set_addr(at_, 0, sc_df_norm.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_cproj.gpu_addr);
+                mm_argtable_set_addr(at_, 2, DL.mlp_conv_base.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_cout.gpu_addr);
+                mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &cp, sizeof(cp)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, B_tot, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+            enc_q4_gu_silu(sc_df_cout.gpu_addr, DL.gate_up_proj, DL.gate_proj, DL.up_proj, sc_df_mlp.gpu_addr, B_tot);
+            enc_q4_linear(sc_df_mlp.gpu_addr, DL.down_proj, 0, sc_df_branch.gpu_addr, B_tot, 1u, true);
+        }
+
+        {
+            const auto& LL = DF.layers[Qwen36Config::DF_LAYERS - 1];
+            DraftConvP cp{B_tot, H, Qwen36Config::DF_CONV_GROUP, Qwen36Config::DF_CONV_GROUPS, BS, 1u, 1u, Qwen36Config::RMS_EPS};
+            mm_enc_set_pipeline(ctx_, p_df_conv_fin);
+            mm_argtable_set_addr(at_, 0, sc_df_branch.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_cproj.gpu_addr);
+            mm_argtable_set_addr(at_, 2, LL.mlp_conv_base.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_res.gpu_addr);
+            mm_argtable_set_addr(at_, 4, DF.final_norm.gpu_addr); mm_argtable_set_addr(at_, 5, sc_df_res.gpu_addr);
+            mm_argtable_set_addr(at_, 6, sc_df_norm.gpu_addr); mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &cp, sizeof(cp)));
+            mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, B_tot, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+
+        {
+            struct { uint32_t B_streams, H; } gp{B_streams, H};
+            mm_enc_set_pipeline(ctx_, p_df_gather_pred);
+            mm_argtable_set_addr(at_, 0, sc_df_norm.gpu_addr);
+            mm_argtable_set_addr(at_, 1, sc_df_pred_h.gpu_addr);
+            mm_argtable_set_addr(at_, 2, mm_push_constants(ctx_, &gp, sizeof(gp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, K_tot, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+
+        bool pruned = (df_prune_v_ > 0 && df_prune_v_ < Qwen36Config::VOCAB_SIZE - 320u);
+        uint32_t v_eff = pruned ? (df_prune_v_ + 320u) : Qwen36Config::VOCAB_SIZE;
+        if (pruned) {
+            struct { uint32_t M, V_head, V_tail, V_tail_off, K; } plp{K_tot, df_prune_v_, 320u, Qwen36Config::VOCAB_SIZE - 320u, H};
+            mm_enc_set_pipeline(ctx_, (K_tot <= 8) ? p_draft_lm_nax_m8 : p_draft_lm_nax_m32);
+            mm_argtable_set_addr(at_, 0, sc_df_pred_h.gpu_addr);
+            mm_argtable_set_addr(at_, 1, W_.lm_head.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, W_.lm_head.s.gpu_addr);
+            mm_argtable_set_addr(at_, 3, W_.lm_head.b.gpu_addr);
+            mm_argtable_set_addr(at_, 4, sc_df_logits.gpu_addr);
+            mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &plp, sizeof(plp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, (v_eff + 31u) >> 5, (K_tot <= 8) ? 1u : ((K_tot + 31u) >> 5), 1, 128, 1, 1);
+        } else {
+            enc_linear(W_.lm_head, sc_df_pred_h.gpu_addr, 0, sc_df_logits.gpu_addr, K_tot, 0u, false);
+        }
+        enc_bf16_linear(sc_df_pred_h.gpu_addr, DF.sel_hidden_proj.gpu_addr, 0, sc_df_sel_h.gpu_addr, K_tot, Qwen36Config::DF_SEL_RANK, H, 1u, true);
+
+        {
+            uint32_t chunks = (v_eff + 1023u) / 1024u;
+            struct { uint32_t B, V, chunks; } tp{K_tot, v_eff, chunks};
+            uint64_t tpa = mm_push_constants(ctx_, &tp, sizeof(tp));
+            mm_enc_set_pipeline(ctx_, p_topk16_s1);
+            mm_argtable_set_addr(at_, 0, sc_df_logits.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_topk_pv.gpu_addr);
+            mm_argtable_set_addr(at_, 2, sc_df_topk_pi.gpu_addr); mm_argtable_set_addr(at_, 3, tpa);
+            mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, chunks, K_tot, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            mm_enc_set_pipeline(ctx_, p_topk16_s2);
+            mm_argtable_set_addr(at_, 0, sc_df_topk_pv.gpu_addr); mm_argtable_set_addr(at_, 1, sc_df_topk_pi.gpu_addr);
+            mm_argtable_set_addr(at_, 2, sc_df_topk_val.gpu_addr); mm_argtable_set_addr(at_, 3, sc_df_topk_id.gpu_addr);
+            mm_argtable_set_addr(at_, 4, tpa);
+            mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, K_tot, 1, 1, 256, 1, 1);
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+        if (pruned) {
+            int32_t* ids = (int32_t*)sc_df_topk_id.cpu_ptr;
+            uint32_t v_tail_off = Qwen36Config::VOCAB_SIZE - 320u;
+            for (uint32_t i = 0; i < K_tot * 16u; ++i) {
+                if ((uint32_t)ids[i] >= df_prune_v_) ids[i] = (int32_t)(v_tail_off + ((uint32_t)ids[i] - df_prune_v_));
+            }
+        }
+    }
+
+    // ---- MTP step helper ----
+    void enc_mtp_step(uint64_t h_in_addr, uint32_t B, bool is_prefill, uint32_t start_pos, uint32_t slot,
+                      bool compute_logits, uint64_t tok_ids_override = 0, uint64_t pos_ids_override = 0,
+                      bool use_pruned_greedy = false, uint32_t draft_out_idx = 0,
+                      uint64_t slot_ids_override = 0, uint32_t batch_stride_a = 0, uint32_t batch_off_a = 0,
+                      uint64_t batch_out_b_addr = 0) {
+        struct { uint32_t R, H; float eps; } mp{B, Qwen36Config::H, Qwen36Config::RMS_EPS};
+        mm_enc_set_pipeline(ctx_, p_mtp_norm_cat);
+        mm_argtable_set_addr(at_, 0, tok_ids_override ? tok_ids_override : sc_mtp_toks.gpu_addr);
+        mm_argtable_set_addr(at_, 1, W_.embed_tokens.w.gpu_addr);
+        mm_argtable_set_addr(at_, 2, W_.embed_tokens.s.gpu_addr);
+        mm_argtable_set_addr(at_, 3, W_.embed_tokens.b.gpu_addr);
+        mm_argtable_set_addr(at_, 4, h_in_addr);
+        mm_argtable_set_addr(at_, 5, W_.mtp.pre_fc_norm_emb.gpu_addr);
+        mm_argtable_set_addr(at_, 6, W_.mtp.pre_fc_norm_hid.gpu_addr);
+        mm_argtable_set_addr(at_, 7, sc_mtp_in4096.gpu_addr);
+        mm_argtable_set_addr(at_, 8, mm_push_constants(ctx_, &mp, sizeof(mp)));
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+        mm_enc_barrier(ctx_);
+
+        enc_linear(W_.mtp.fc, sc_mtp_in4096.gpu_addr, 0, sc_mtp_h.gpu_addr, B, 1u, true);
+
+        const auto& ml = W_.mtp.layer0;
+        enc_rmsnorm(sc_mtp_h.gpu_addr, ml.attn_norm.gpu_addr, sc_norm.gpu_addr, B);
+        enc_fa_layer(ml.fa, kv_mtp_k, kv_mtp_v, sc_norm.gpu_addr, sc_mtp_h.gpu_addr, B, is_prefill, start_pos, slot, pos_ids_override, slot_ids_override);
+        enc_rmsnorm(sc_mtp_h.gpu_addr, ml.ffn_norm.gpu_addr, sc_norm.gpu_addr, B);
+        enc_moe_block(ml.moe, sc_norm.gpu_addr, sc_mtp_h.gpu_addr, B);
+
+        if (compute_logits) {
+            enc_rmsnorm(sc_mtp_h.gpu_addr, W_.mtp.norm.gpu_addr, sc_norm.gpu_addr, B);
+            if (use_pruned_greedy && B == 1 && draft_v_head_ > 0 && draft_v_head_ < Qwen36Config::VOCAB_SIZE - 320u) {
+                uint32_t v_head = draft_v_head_, v_tail = 320u, v_tail_off = Qwen36Config::VOCAB_SIZE - v_tail;
+                uint32_t v_tot = v_head + v_tail;
+                struct { uint32_t V_head, V_tail, V_tail_off, K; } dlp{v_head, v_tail, v_tail_off, Qwen36Config::H};
+                mm_enc_set_pipeline(ctx_, p_draft_lm);
+                mm_argtable_set_addr(at_, 0, sc_norm.gpu_addr);
+                mm_argtable_set_addr(at_, 1, W_.lm_head.w.gpu_addr);
+                mm_argtable_set_addr(at_, 2, W_.lm_head.s.gpu_addr);
+                mm_argtable_set_addr(at_, 3, W_.lm_head.b.gpu_addr);
+                mm_argtable_set_addr(at_, 4, sc_logits.gpu_addr);
+                mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &dlp, sizeof(dlp)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, (v_tot + 7u) >> 3, 1, 1, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                struct { uint32_t B, V, blocks; } ap{1u, v_tot, ARGMAX_BLOCKS};
+                mm_enc_set_pipeline(ctx_, p_argmax_s1);
+                mm_argtable_set_addr(at_, 0, sc_logits.gpu_addr);
+                mm_argtable_set_addr(at_, 1, sc_blk_val.gpu_addr);
+                mm_argtable_set_addr(at_, 2, sc_blk_idx.gpu_addr);
+                mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, ARGMAX_BLOCKS, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                struct { uint32_t V_head, V_tail, V_tail_off, blocks, out_idx; } d2p{v_head, v_tail, v_tail_off, ARGMAX_BLOCKS, draft_out_idx};
+                mm_enc_set_pipeline(ctx_, p_draft_arg2);
+                mm_argtable_set_addr(at_, 0, sc_blk_val.gpu_addr);
+                mm_argtable_set_addr(at_, 1, sc_blk_idx.gpu_addr);
+                mm_argtable_set_addr(at_, 2, sc_tok_ids.gpu_addr);
+                mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &d2p, sizeof(d2p)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, 1, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            } else if (use_pruned_greedy && B > 1 && batch_stride_a > 0) {
+                uint32_t v_head = (draft_v_head_ > 0 && draft_v_head_ < Qwen36Config::VOCAB_SIZE - 320u) ? draft_v_head_ : 65536u;
+                uint32_t v_tail = 320u, v_tail_off = Qwen36Config::VOCAB_SIZE - v_tail;
+                uint32_t v_tot = v_head + v_tail;
+                struct { uint32_t M, V_head, V_tail, V_tail_off, K; } plp{B, v_head, v_tail, v_tail_off, Qwen36Config::H};
+                mm_enc_set_pipeline(ctx_, p_draft_lm_nax_m8);
+                mm_argtable_set_addr(at_, 0, sc_norm.gpu_addr);
+                mm_argtable_set_addr(at_, 1, W_.lm_head.w.gpu_addr);
+                mm_argtable_set_addr(at_, 2, W_.lm_head.s.gpu_addr);
+                mm_argtable_set_addr(at_, 3, W_.lm_head.b.gpu_addr);
+                mm_argtable_set_addr(at_, 4, sc_logits.gpu_addr);
+                mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &plp, sizeof(plp)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, (v_tot + 31u) >> 5, 1, 1, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                struct { uint32_t B, V, blocks; } ap{B, v_tot, ARGMAX_BLOCKS};
+                mm_enc_set_pipeline(ctx_, p_argmax_s1);
+                mm_argtable_set_addr(at_, 0, sc_logits.gpu_addr);
+                mm_argtable_set_addr(at_, 1, sc_blk_val.gpu_addr);
+                mm_argtable_set_addr(at_, 2, sc_blk_idx.gpu_addr);
+                mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, ARGMAX_BLOCKS, B, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                struct { uint32_t B, V_head, V_tail, V_tail_off, blocks, stride_a, off_a; } bp{
+                    B, v_head, v_tail, v_tail_off, ARGMAX_BLOCKS, batch_stride_a, batch_off_a};
+                mm_enc_set_pipeline(ctx_, p_draft_arg2_batch);
+                mm_argtable_set_addr(at_, 0, sc_blk_val.gpu_addr);
+                mm_argtable_set_addr(at_, 1, sc_blk_idx.gpu_addr);
+                mm_argtable_set_addr(at_, 2, sc_tok_ids.gpu_addr);
+                mm_argtable_set_addr(at_, 3, batch_out_b_addr);
+                mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &bp, sizeof(bp)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            } else {
+                enc_linear(W_.lm_head, sc_norm.gpu_addr, 0, sc_logits.gpu_addr, B, 0u, true);
+                enc_argmax(sc_logits.gpu_addr, B);
+            }
+        }
+    }
+
+    // ---- Sampling helpers (exact lossless for T=0 AND T>0, 4-wide SIMD max + zero-alloc reuse!) ----
+    static FilteredDist build_filtered_dist(const float* logits, uint32_t V, float temp, int32_t top_k, float top_p) {
+        FilteredDist d;
+        float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f, m3 = -1e30f;
+        uint32_t i = 0;
+        for (; i + 3u < V; i += 4u) {
+            if (logits[i]     > m0) m0 = logits[i];
+            if (logits[i + 1] > m1) m1 = logits[i + 1];
+            if (logits[i + 2] > m2) m2 = logits[i + 2];
+            if (logits[i + 3] > m3) m3 = logits[i + 3];
+        }
+        float mx = std::max(std::max(m0, m1), std::max(m2, m3));
+        for (; i < V; ++i) if (logits[i] > mx) mx = logits[i];
+        float eff_t = std::max(temp, 1e-4f);
+        float inv_t = 1.0f / eff_t;
+        float cut = mx - 18.0f * eff_t;
+        static thread_local std::vector<std::pair<float, int32_t>> cand;
+        cand.clear();
+        for (uint32_t j = 0; j < V; ++j) {
+            float v = logits[j];
+            if (v >= cut) cand.emplace_back(v, (int32_t)j);
+        }
+        if (top_k > 0 && (int32_t)cand.size() > top_k) {
+            std::partial_sort(cand.begin(), cand.begin() + top_k, cand.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+            cand.resize((size_t)top_k);
+        } else {
+            std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        }
+        double sum = 0.0;
+        d.items.resize(cand.size());
+        for (size_t j = 0; j < cand.size(); ++j) {
+            float e = std::exp((cand[j].first - mx) * inv_t);
+            d.items[j] = {cand[j].second, e};
+            sum += e;
+        }
+        float inv_s = (float)(1.0 / sum);
+        for (auto& kv : d.items) kv.second *= inv_s;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            double acc = 0.0;
+            size_t keep = d.items.size();
+            for (size_t j = 0; j < d.items.size(); ++j) {
+                acc += d.items[j].second;
+                if (acc >= top_p) { keep = j + 1; break; }
+            }
+            d.items.resize(keep);
+            double s2 = 0.0;
+            for (const auto& kv : d.items) s2 += kv.second;
+            float inv2 = (float)(1.0 / s2);
+            for (auto& kv : d.items) kv.second *= inv2;
+        }
+        return d;
+    }
+
+    static float dist_prob(const FilteredDist& d, int32_t tok) {
+        for (const auto& kv : d.items) if (kv.first == tok) return kv.second;
+        return 0.0f;
+    }
+
+    static int32_t sample_dist(const FilteredDist& d, SamplingParams& sp) {
+        double u = sp.rand01(), acc = 0.0;
+        for (const auto& kv : d.items) {
+            acc += kv.second;
+            if (u <= acc) return kv.first;
+        }
+        return d.items.back().first;
+    }
+
+    static FilteredDist build_residual_dist(const FilteredDist& p, const FilteredDist& q) {
+        FilteredDist r;
+        r.items.reserve(p.items.size());
+        double sum = 0.0;
+        for (const auto& kv : p.items) {
+            float diff = kv.second - dist_prob(q, kv.first);
+            if (diff > 0.0f) { r.items.emplace_back(kv.first, diff); sum += diff; }
+        }
+        if (sum <= 0.0) return p;
+        float inv = (float)(1.0 / sum);
+        for (auto& kv : r.items) kv.second *= inv;
+        return r;
+    }
+
+    static int32_t sample_residual(const FilteredDist& p, const FilteredDist& q, SamplingParams& sp) {
+        std::vector<std::pair<int32_t, float>> res;
+        res.reserve(p.items.size());
+        double sum = 0.0;
+        for (const auto& kv : p.items) {
+            float diff = kv.second - dist_prob(q, kv.first);
+            if (diff > 0.0f) { res.emplace_back(kv.first, diff); sum += diff; }
+        }
+        if (sum <= 0.0) return sample_dist(p, sp);
+        double u = sp.rand01() * sum, acc = 0.0;
+        for (const auto& kv : res) {
+            acc += kv.second;
+            if (u <= acc) return kv.first;
+        }
+        return res.back().first;
+    }
+
+    int32_t sample_row(uint32_t row, SamplingParams& sp) {
+        if (sp.temperature <= 1e-5f) return ((const int32_t*)sc_argmax_out.cpu_ptr)[row];
+        const float* lg = (const float*)sc_logits.cpu_ptr + (uint64_t)row * Qwen36Config::VOCAB_SIZE;
+        auto d = build_filtered_dist(lg, Qwen36Config::VOCAB_SIZE, sp.temperature, sp.top_k, sp.top_p);
+        return sample_dist(d, sp);
+    }
+
+    // ---- Slot & Prefix Cache Management ----
+    void slot_reset(uint32_t slot, bool zero_gdn = true) {
+        slots_[slot].pos = 0;
+        slots_[slot].mtp_pos = 0;
+        slots_[slot].df_len = 0;
+        slots_[slot].df_start = 0;
+        slots_[slot].pending_mtp_cnt = 0;
+        slots_[slot].gdn_buf = 0;
+        slots_[slot].pending_gdn_commit = 0;
+        slots_[slot].pending_gdn_use_map = false;
+        slots_[slot].pending_fa_copy_cnt = 0;
+        slots_[slot].pending_df_cnt = 0;
+        slots_[slot].pending_df_use_map = false;
+        slots_[slot].active = false;
+        slots_[slot].mtp_primed = false;
+        slots_[slot].prompt_tokens.clear();
+        if (zero_gdn) {
+            for (uint32_t gi = 0; gi < Qwen36Config::NUM_GDN_LAYERS; ++gi) {
+                size_t conv_s = 3ull * Qwen36Config::GDN_CONV_DIM * 2ull;
+                size_t ssm_s  = Qwen36Config::GDN_V_HEADS * 128ull * 128ull * 4ull;
+                std::memset((uint8_t*)gdn_conv[gi].cpu_ptr + slot * conv_s, 0, conv_s);
+                std::memset((uint8_t*)gdn_conv[gi].cpu_ptr + (slot + MAX_SLOTS) * conv_s, 0, conv_s);
+                std::memset((uint8_t*)gdn_ssm[gi].cpu_ptr + slot * ssm_s, 0, ssm_s);
+                std::memset((uint8_t*)gdn_ssm[gi].cpu_ptr + (slot + MAX_SLOTS) * ssm_s, 0, ssm_s);
+            }
+        }
+    }
+
+    void slot_release(uint32_t slot) {
+        if (slot < MAX_SLOTS) {
+            flush_slot_pending(slot);
+            slots_[slot].active = false;
+        }
+    }
+
+    void slot_save_prefix(uint32_t slot, bool with_logits = true, uint32_t snap_len = 0) {
+        uint32_t n_tok = snap_len ? snap_len : slots_[slot].pos;
+        if (slot >= MAX_SLOTS || n_tok < 128 || slots_[slot].prompt_tokens.size() < n_tok) return;
+        flush_slot_pending(slot);
+        const auto& toks = slots_[slot].prompt_tokens;
+        for (auto& ex : prefix_cache_) {
+            if (ex.pos == n_tok && ex.tokens.size() == n_tok &&
+                std::memcmp(ex.tokens.data(), toks.data(), n_tok * sizeof(int32_t)) == 0 &&
+                (!with_logits || !ex.last_logits.empty())) {
+                ex.lru_tick = ++prefix_lru_;
+                return;
+            }
+        }
+        PrefixSnapshot snap;
+        snap.tokens.assign(toks.begin(), toks.begin() + n_tok);
+        snap.pos = n_tok;
+        snap.mtp_pos = slots_[slot].mtp_pos;
+        snap.mtp_primed = slots_[slot].mtp_primed;
+        snap.lru_tick = ++prefix_lru_;
+        bool save_df = (W_.dflash.loaded && slots_[slot].df_len == n_tok);
+        if (save_df) {
+            snap.df_len = n_tok;
+            snap.df_start = slots_[slot].df_start;
+        }
+
+        // Compute exact GPU buffer layout (single compact GPU DMA buffer -> 1-2ms save & restore!)
+        auto align256 = [](size_t x) -> size_t { return (x + 255ull) & ~255ull; };
+        size_t off = 0;
+        size_t fa_hb = (size_t)n_tok * Qwen36Config::FA_HEAD_DIM * 2ull;
+        size_t fa_kv_sz = fa_hb * Qwen36Config::FA_KV_HEADS;
+        for (uint32_t fi = 0; fi < Qwen36Config::NUM_FA_LAYERS; ++fi) {
+            snap.off_fa_k[fi] = off; off = align256(off + fa_kv_sz);
+            snap.off_fa_v[fi] = off; off = align256(off + fa_kv_sz);
+        }
+        size_t mtp_hb = (size_t)snap.mtp_pos * Qwen36Config::FA_HEAD_DIM * 2ull;
+        size_t mtp_kv_sz = mtp_hb * Qwen36Config::FA_KV_HEADS;
+        if (snap.mtp_primed && snap.mtp_pos > 0) {
+            snap.off_mtp_k = off; off = align256(off + mtp_kv_sz);
+            snap.off_mtp_v = off; off = align256(off + mtp_kv_sz);
+        }
+        size_t conv_s = 3ull * Qwen36Config::GDN_CONV_DIM * 2ull;
+        size_t ssm_s  = Qwen36Config::GDN_V_HEADS * 128ull * 128ull * 4ull;
+        for (uint32_t gi = 0; gi < Qwen36Config::NUM_GDN_LAYERS; ++gi) {
+            snap.off_gdn_conv[gi] = off; off = align256(off + conv_s);
+            snap.off_gdn_ssm[gi]  = off; off = align256(off + ssm_s);
+        }
+        size_t h_sz = Qwen36Config::H * 2ull;
+        snap.off_h_last = off; off = align256(off + h_sz);
+        size_t df_s_b = (size_t)DF_RING * Qwen36Config::DF_KV_HEADS * Qwen36Config::DF_HEAD_DIM * 2ull;
+        if (save_df) {
+            for (uint32_t l = 0; l < Qwen36Config::DF_LAYERS; ++l) {
+                snap.off_df_k[l] = off; off = align256(off + df_s_b);
+                snap.off_df_v[l] = off; off = align256(off + df_s_b);
+            }
+        }
+
+        // Evict LRU before allocating new GPU snapshot to bound peak RSS!
+        if (prefix_cache_.size() >= MAX_PREFIX_SNAPS) {
+            auto victim = std::min_element(prefix_cache_.begin(), prefix_cache_.end(),
+                                           [](const auto& a, const auto& b) { return a.lru_tick < b.lru_tick; });
+            if (victim->gpu_buf) { mm_buf_free(ctx_, victim->gpu_buf); victim->gpu_buf = nullptr; }
+            prefix_cache_.erase(victim);
+        }
+        snap.gpu_buf = mm_buf_alloc(ctx_, off);
+        if (!snap.gpu_buf) return;
+        mm_residency_commit(ctx_);
+
+        size_t slot_stride_b = (size_t)Qwen36Config::FA_KV_HEADS * max_ctx_ * Qwen36Config::FA_HEAD_DIM * 2ull;
+        size_t head_stride_b = (size_t)max_ctx_ * Qwen36Config::FA_HEAD_DIM * 2ull;
+        uint32_t gslot = slot + (slots_[slot].gdn_buf ? MAX_SLOTS : 0u);
+
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        for (uint32_t fi = 0; fi < Qwen36Config::NUM_FA_LAYERS; ++fi) {
+            for (uint32_t h = 0; h < Qwen36Config::FA_KV_HEADS; ++h) {
+                mm_enc_copy_buf(ctx_, kv_fa_k[fi].buf, kv_fa_k[fi].offset + slot * slot_stride_b + h * head_stride_b,
+                                snap.gpu_buf, snap.off_fa_k[fi] + h * fa_hb, fa_hb);
+                mm_enc_copy_buf(ctx_, kv_fa_v[fi].buf, kv_fa_v[fi].offset + slot * slot_stride_b + h * head_stride_b,
+                                snap.gpu_buf, snap.off_fa_v[fi] + h * fa_hb, fa_hb);
+            }
+        }
+        if (snap.mtp_primed && snap.mtp_pos > 0) {
+            for (uint32_t h = 0; h < Qwen36Config::FA_KV_HEADS; ++h) {
+                mm_enc_copy_buf(ctx_, kv_mtp_k.buf, kv_mtp_k.offset + slot * slot_stride_b + h * head_stride_b,
+                                snap.gpu_buf, snap.off_mtp_k + h * mtp_hb, mtp_hb);
+                mm_enc_copy_buf(ctx_, kv_mtp_v.buf, kv_mtp_v.offset + slot * slot_stride_b + h * head_stride_b,
+                                snap.gpu_buf, snap.off_mtp_v + h * mtp_hb, mtp_hb);
+            }
+        }
+        for (uint32_t gi = 0; gi < Qwen36Config::NUM_GDN_LAYERS; ++gi) {
+            mm_enc_copy_buf(ctx_, gdn_conv[gi].buf, gdn_conv[gi].offset + gslot * conv_s,
+                            snap.gpu_buf, snap.off_gdn_conv[gi], conv_s);
+            mm_enc_copy_buf(ctx_, gdn_ssm[gi].buf, gdn_ssm[gi].offset + gslot * ssm_s,
+                            snap.gpu_buf, snap.off_gdn_ssm[gi], ssm_s);
+        }
+        mm_enc_copy_buf(ctx_, slot_h_last[slot].buf, slot_h_last[slot].offset,
+                        snap.gpu_buf, snap.off_h_last, h_sz);
+        if (save_df) {
+            for (uint32_t l = 0; l < Qwen36Config::DF_LAYERS; ++l) {
+                mm_enc_copy_buf(ctx_, df_k_ring[l].buf, df_k_ring[l].offset + slot * df_s_b,
+                                snap.gpu_buf, snap.off_df_k[l], df_s_b);
+                mm_enc_copy_buf(ctx_, df_v_ring[l].buf, df_v_ring[l].offset + slot * df_s_b,
+                                snap.gpu_buf, snap.off_df_v[l], df_s_b);
+            }
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+
+        if (with_logits) {
+            snap.last_logits.resize(Qwen36Config::VOCAB_SIZE);
+            std::memcpy(snap.last_logits.data(), sc_logits.cpu_ptr, (size_t)Qwen36Config::VOCAB_SIZE * sizeof(float));
+            snap.first_argmax = ((const int32_t*)sc_argmax_out.cpu_ptr)[0];
+        }
+        prefix_cache_.push_back(std::move(snap));
+    }
+
+    uint32_t try_restore_prefix(uint32_t slot, const int32_t* toks, uint32_t n_toks, bool* exact_hit = nullptr) {
+        if (exact_hit) *exact_hit = false;
+        int best_i = -1;
+        uint32_t best_len = 0;
+        for (size_t i = 0; i < prefix_cache_.size(); ++i) {
+            const auto& sn = prefix_cache_[i];
+            if (!sn.gpu_buf) continue;
+            bool ok_len = (sn.pos < n_toks) || (sn.pos == n_toks && !sn.last_logits.empty());
+            if (ok_len && sn.pos > best_len) {
+                if (std::memcmp(sn.tokens.data(), toks, sn.pos * sizeof(int32_t)) == 0) {
+                    best_len = sn.pos; best_i = (int)i;
+                }
+            }
+        }
+        if (best_i < 0) return 0;
+
+        auto& snap = prefix_cache_[best_i];
+        snap.lru_tick = ++prefix_lru_;
+        size_t slot_stride_b = (size_t)Qwen36Config::FA_KV_HEADS * max_ctx_ * Qwen36Config::FA_HEAD_DIM * 2ull;
+        size_t head_stride_b = (size_t)max_ctx_ * Qwen36Config::FA_HEAD_DIM * 2ull;
+        size_t fa_hb = (size_t)snap.pos * Qwen36Config::FA_HEAD_DIM * 2ull;
+        size_t mtp_hb = (size_t)snap.mtp_pos * Qwen36Config::FA_HEAD_DIM * 2ull;
+        size_t conv_s = 3ull * Qwen36Config::GDN_CONV_DIM * 2ull;
+        size_t ssm_s  = Qwen36Config::GDN_V_HEADS * 128ull * 128ull * 4ull;
+        size_t h_sz   = Qwen36Config::H * 2ull;
+        size_t df_s_b = (size_t)DF_RING * Qwen36Config::DF_KV_HEADS * Qwen36Config::DF_HEAD_DIM * 2ull;
+
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        for (uint32_t fi = 0; fi < Qwen36Config::NUM_FA_LAYERS; ++fi) {
+            for (uint32_t h = 0; h < Qwen36Config::FA_KV_HEADS; ++h) {
+                mm_enc_copy_buf(ctx_, snap.gpu_buf, snap.off_fa_k[fi] + h * fa_hb,
+                                kv_fa_k[fi].buf, kv_fa_k[fi].offset + slot * slot_stride_b + h * head_stride_b, fa_hb);
+                mm_enc_copy_buf(ctx_, snap.gpu_buf, snap.off_fa_v[fi] + h * fa_hb,
+                                kv_fa_v[fi].buf, kv_fa_v[fi].offset + slot * slot_stride_b + h * head_stride_b, fa_hb);
+            }
+        }
+        if (snap.mtp_primed && snap.mtp_pos > 0) {
+            for (uint32_t h = 0; h < Qwen36Config::FA_KV_HEADS; ++h) {
+                mm_enc_copy_buf(ctx_, snap.gpu_buf, snap.off_mtp_k + h * mtp_hb,
+                                kv_mtp_k.buf, kv_mtp_k.offset + slot * slot_stride_b + h * head_stride_b, mtp_hb);
+                mm_enc_copy_buf(ctx_, snap.gpu_buf, snap.off_mtp_v + h * mtp_hb,
+                                kv_mtp_v.buf, kv_mtp_v.offset + slot * slot_stride_b + h * head_stride_b, mtp_hb);
+            }
+        }
+        for (uint32_t gi = 0; gi < Qwen36Config::NUM_GDN_LAYERS; ++gi) {
+            mm_enc_copy_buf(ctx_, snap.gpu_buf, snap.off_gdn_conv[gi],
+                            gdn_conv[gi].buf, gdn_conv[gi].offset + slot * conv_s, conv_s);
+            mm_enc_copy_buf(ctx_, snap.gpu_buf, snap.off_gdn_ssm[gi],
+                            gdn_ssm[gi].buf, gdn_ssm[gi].offset + slot * ssm_s, ssm_s);
+        }
+        mm_enc_copy_buf(ctx_, snap.gpu_buf, snap.off_h_last,
+                        slot_h_last[slot].buf, slot_h_last[slot].offset, h_sz);
+        if (W_.dflash.loaded && snap.df_len > 0) {
+            for (uint32_t l = 0; l < Qwen36Config::DF_LAYERS; ++l) {
+                mm_enc_copy_buf(ctx_, snap.gpu_buf, snap.off_df_k[l],
+                                df_k_ring[l].buf, df_k_ring[l].offset + slot * df_s_b, df_s_b);
+                mm_enc_copy_buf(ctx_, snap.gpu_buf, snap.off_df_v[l],
+                                df_v_ring[l].buf, df_v_ring[l].offset + slot * df_s_b, df_s_b);
+            }
+            slots_[slot].df_len = snap.pos;
+            slots_[slot].df_start = snap.df_start;
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+
+        slots_[slot].pos = snap.pos;
+        slots_[slot].mtp_pos = snap.mtp_pos;
+        slots_[slot].mtp_primed = snap.mtp_primed;
+        slots_[slot].gdn_buf = 0;
+        if (snap.pos == n_toks && !snap.last_logits.empty()) {
+            std::memcpy(sc_logits.cpu_ptr, snap.last_logits.data(), (size_t)Qwen36Config::VOCAB_SIZE * sizeof(float));
+            ((int32_t*)sc_argmax_out.cpu_ptr)[0] = snap.first_argmax;
+            if (exact_hit) *exact_hit = true;
+        }
+        return snap.pos;
+    }
+
+    // ---- Prefill ----
+    int slot_prefill(
+        uint32_t slot, const int32_t* toks, uint32_t n_toks,
+        float temperature, int32_t top_k, float top_p, uint64_t seed,
+        uint32_t* cached_out, double* pf_ms_out, int32_t* first_tok_out
+    ) {
+        if (slot >= MAX_SLOTS || n_toks == 0 || n_toks >= max_ctx_) return -1;
+        auto t0 = std::chrono::steady_clock::now();
+
+        // Flush any deferred DFlash taps from other slots before reusing shared sc_df_cap_h!
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+            if (s != slot && slots_[s].pending_df_cnt > 0) flush_slot_pending(s);
+        }
+
+        slot_reset(slot, false);
+        bool exact_hit = false;
+        uint32_t cached = try_restore_prefix(slot, toks, n_toks, &exact_hit);
+        if (cached == 0u) slot_reset(slot, true);
+        if (cached_out) *cached_out = cached;
+
+        slots_[slot].active = true;
+        slots_[slot].sp.temperature = temperature;
+        slots_[slot].sp.top_k = top_k;
+        slots_[slot].sp.top_p = top_p;
+        slots_[slot].sp.rng_state = seed ? seed : 0x9E3779B97F4A7C15ull;
+        slots_[slot].prompt_tokens.assign(toks, toks + n_toks);
+
+        uint32_t start = cached;
+        uint32_t pos = cached;
+        bool want_mtp = (use_mtp_ && W_.mtp.present && (!use_dflash_ || (c4_mtp_k_ > 0u && n_toks <= 2048u)));
+        if (cached > 0 && !exact_hit && want_mtp && slots_[slot].mtp_primed) {
+            ((int32_t*)sc_mtp_toks.cpu_ptr)[0] = toks[cached];
+            ((int32_t*)sc_slot_ids.cpu_ptr)[0] = (int32_t)slot;
+            ((uint32_t*)sc_pos_ids.cpu_ptr)[0] = cached - 1;
+            mm_cmd_begin(ctx_);
+            mm_enc_begin(ctx_);
+            enc_mtp_step(slot_h_last[slot].gpu_addr, 1, false, cached - 1, slot, false);
+            mm_enc_end(ctx_);
+            mm_cmd_submit_and_wait(ctx_, nullptr);
+            slots_[slot].mtp_pos = cached;
+        }
+
+        // Detect system / turn boundary (<|im_end|>=248046) or chunk boundary to cache shared prefixes cleanly!
+        uint32_t split_pt = 0u;
+        if (!exact_hit && n_toks >= 256u) {
+            for (uint32_t i = n_toks - 16u; i >= 128u; --i) {
+                if (toks[i] == 248046) { split_pt = i + 1u; break; }
+            }
+        }
+        uint32_t last_chunk_snap = (!exact_hit && split_pt == 0u && n_toks > MAX_CHUNK + 64u) ? (((n_toks - 1u) / MAX_CHUNK) * MAX_CHUNK) : 0u;
+
+        // Move 37 R3: DF_PF_WIN=512 + emit-before-ingest on final chunk (zero wasted TTFT!)
+        uint32_t df_start_needed = (n_toks > DF_PF_WIN) ? (n_toks - DF_PF_WIN) : 0u;
+        if (cached == 0u) {
+            slots_[slot].df_start = df_start_needed;
+        } else if (slots_[slot].df_len < cached || df_start_needed > cached) {
+            slots_[slot].df_start = std::max(cached, df_start_needed);
+        }
+        uint32_t last_B = 1u;
+
+        while (pos < n_toks) {
+            uint32_t B = std::min<uint32_t>(MAX_CHUNK, n_toks - pos);
+            if (split_pt > pos && split_pt < pos + B) B = split_pt - pos;
+            if (last_chunk_snap > pos && last_chunk_snap < pos + B) B = last_chunk_snap - pos;
+            last_B = B;
+            bool is_last = (pos + B == n_toks);
+            bool need_df = (use_dflash_ && W_.dflash.loaded && (pos + B > df_start_needed));
+
+            int32_t* ti = (int32_t*)sc_tok_ids.cpu_ptr;
+            int32_t* si = (int32_t*)sc_slot_ids.cpu_ptr;
+            uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
+            for (uint32_t i = 0; i < B; ++i) {
+                ti[i] = toks[pos + i]; si[i] = (int32_t)slot; pi[i] = pos + i;
+            }
+
+            uint32_t mask = slots_[slot].gdn_buf ? (1u << slot) : 0u;
+            mm_cmd_begin(ctx_);
+            mm_enc_begin(ctx_);
+            enc_forward_40layers(B, B, slot, pos, (B > 1), mask, mask, false, need_df, is_last, B - 1, 1);
+
+            if (need_df) {
+                uint32_t ing_off = (pos < df_start_needed) ? (df_start_needed - pos) : 0u;
+                uint32_t ing_cnt = B - ing_off;
+                if (is_last) {
+                    // Defer final-chunk DFlash ingest until after first token is emitted!
+                    slots_[slot].pending_df_row_off = ing_off;
+                    slots_[slot].pending_df_pos = pos + ing_off;
+                    slots_[slot].pending_df_cnt = ing_cnt;
+                } else {
+                    enc_dflash_ingest(slot, ing_off, ing_cnt, pos + ing_off);
+                }
+                slots_[slot].df_len = pos + B;
+            }
+            if (want_mtp) {
+                uint32_t mtp_b = is_last ? (B > 1 ? B - 1 : 0) : B;
+                if (mtp_b > 0) {
+                    int32_t* mt = (int32_t*)sc_mtp_toks.cpu_ptr;
+                    for (uint32_t i = 0; i < mtp_b; ++i) mt[i] = toks[pos + i + 1];
+                    enc_mtp_step(sc_h.gpu_addr, mtp_b, (mtp_b > 1), pos, slot, false);
+                    slots_[slot].mtp_pos = pos + mtp_b;
+                    slots_[slot].mtp_primed = true;
+                }
+            }
+            mm_enc_end(ctx_);
+            mm_cmd_submit_and_wait(ctx_, nullptr);
+            pos += B;
+            if ((pos == split_pt || pos == last_chunk_snap) && pos < n_toks) {
+                std::memcpy(slot_h_last[slot].cpu_ptr,
+                            (const uint8_t*)sc_h.cpu_ptr + (size_t)(B - 1) * Qwen36Config::H * 2ull,
+                            Qwen36Config::H * 2ull);
+                slots_[slot].pos = pos;
+                slot_save_prefix(slot, false, pos);
+            }
+        }
+
+        if (!exact_hit) {
+            std::memcpy(slot_h_last[slot].cpu_ptr,
+                        (const uint8_t*)sc_h.cpu_ptr + (size_t)(last_B - 1) * Qwen36Config::H * 2ull,
+                        Qwen36Config::H * 2ull);
+        }
+
+        slots_[slot].pos = n_toks;
+        if (want_mtp && n_toks == 1) { slots_[slot].mtp_pos = 0; slots_[slot].mtp_primed = true; }
+
+        int32_t first_tok = sample_row(0, slots_[slot].sp);
+        slots_[slot].last_tok = first_tok;
+        if (first_tok_out) *first_tok_out = first_tok;
+        if (pf_ms_out) *pf_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return 0;
+    }
+
+    // ---- Single-user Decode Step (DFlash2 Block-8 -> MTP -> AR) ----
+    int step_c1(uint32_t slot, int32_t rem_tokens, int32_t* out_toks, int32_t* out_cnt) {
+        if (slot >= MAX_SLOTS || !slots_[slot].active || rem_tokens <= 0) return -1;
+        auto& sm = slots_[slot];
+
+        // 1. DFlash2 Block-8 Parallel Speculative Decode!
+        if (use_dflash_ && W_.dflash.loaded && sm.df_len == sm.pos &&
+            sm.pos + Qwen36Config::DF_BLOCK + 2 < max_ctx_ && rem_tokens > 1) {
+            constexpr uint32_t BS   = Qwen36Config::DF_BLOCK;
+            constexpr uint32_t K    = BS - 1u;
+            constexpr uint32_t TOPK = Qwen36Config::DF_SEL_TOPK;
+            constexpr uint32_t RANK = Qwen36Config::DF_SEL_RANK;
+            uint32_t start = sm.pos;
+
+            bool had_rb = (sm.pending_gdn_commit > 0u);
+            auto t_df0 = std::chrono::steady_clock::now();
+            dflash2_draft_block(slot, sm.last_tok, start);
+            double dt_df = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_df0).count();
+            if (!had_rb) {
+                t_df_ema_ = 0.85 * t_df_ema_ + 0.15 * dt_df;
+            } else {
+                double rb_est = std::clamp(dt_df - t_df_ema_, 0.10, 2.50);
+                t_rb_ema_ = 0.85 * t_rb_ema_ + 0.15 * rb_est;
+            }
+
+            const float* tk_vals    = (const float*)sc_df_topk_val.cpu_ptr;
+            const int32_t* tk_ids   = (const int32_t*)sc_df_topk_id.cpu_ptr;
+            const uint16_t* g_all   = (const uint16_t*)sc_df_sel_h.cpu_ptr;
+            const uint16_t* pred_cb = (const uint16_t*)W_.dflash.sel_pred_cb.cpu_ptr;
+            const uint16_t* succ_cb = (const uint16_t*)W_.dflash.sel_succ_cb.cpu_ptr;
+
+            int32_t block_toks[BS];
+            block_toks[0] = sm.last_tok;
+            int32_t prev_tok = sm.last_tok;
+            bool stochastic = (sm.sp.temperature > 1e-5f);
+            std::vector<FilteredDist> q_dists(K);
+
+            uint32_t max_k = std::min<uint32_t>(K, (uint32_t)rem_tokens - 1u);
+            uint32_t eff_K = max_k;
+            double p_raw[K];
+            double p_hat[K];
+            // Move 37 R3 Wave 4: Track 2nd-best candidate at fork_d in {0, 1} for zero-extra-pass 2-branch tree!
+            int32_t alt_tok[2] = {-1, -1};
+            double  alt_p_raw[2] = {0.0, 0.0};
+            FilteredDist q_alt_dist[2];
+
+            auto score_slot = [&](uint32_t sk, int32_t ptok, double scores[TOPK], int32_t cids[TOPK],
+                                  uint32_t& best_c, double& best_sc) {
+                float q_vec[RANK];
+                const uint16_t* p_row = pred_cb + (size_t)ptok * RANK;
+                const uint16_t* g_row = g_all + (size_t)sk * RANK;
+                for (uint32_t r = 0; r < RANK; ++r)
+                    q_vec[r] = bf16_bits_to_f32(p_row[r]) * bf16_bits_to_f32(g_row[r]);
+                best_c = 0; best_sc = -1e30;
+                for (uint32_t c = 0; c < TOPK; ++c) {
+                    int32_t cid = tk_ids[sk * TOPK + c];
+                    cids[c] = cid;
+                    const uint16_t* s_row = succ_cb + (size_t)cid * RANK;
+                    float dv = 0.0f;
+                    for (uint32_t r = 0; r < RANK; ++r) dv += q_vec[r] * bf16_bits_to_f32(s_row[r]);
+                    double sc = (double)tk_vals[sk * TOPK + c] + (double)dv;
+                    scores[c] = sc;
+                    if (sc > best_sc) { best_sc = sc; best_c = c; }
+                }
+            };
+
+            for (uint32_t sk = 0; sk < max_k; ++sk) {
+                double scores[TOPK];
+                int32_t cids[TOPK];
+                uint32_t best_c = 0;
+                double best_sc = -1e30;
+                score_slot(sk, prev_tok, scores, cids, best_c, best_sc);
+
+                if (!stochastic) {
+                    double sum_e = 0.0;
+                    uint32_t sec_c = (best_c == 0u) ? 1u : 0u;
+                    double sec_sc = -1e30;
+                    for (uint32_t c = 0; c < TOPK; ++c) {
+                        sum_e += std::exp(scores[c] - best_sc);
+                        if (c != best_c && scores[c] > sec_sc) { sec_sc = scores[c]; sec_c = c; }
+                    }
+                    p_raw[sk] = 1.0 / sum_e;
+                    if (sk < 2u) {
+                        alt_tok[sk] = cids[sec_c];
+                        alt_p_raw[sk] = std::exp(sec_sc - best_sc) / sum_e;
+                    }
+                    block_toks[1u + sk] = cids[best_c];
+                    prev_tok = cids[best_c];
+                } else {
+                    double inv_t = 1.0 / std::max((double)sm.sp.temperature, 1e-4);
+                    double sum_p = 0.0;
+                    q_dists[sk].items.resize(TOPK);
+                    for (uint32_t c = 0; c < TOPK; ++c) {
+                        double pr = std::exp((scores[c] - best_sc) * inv_t);
+                        q_dists[sk].items[c] = {cids[c], (float)pr};
+                        sum_p += pr;
+                    }
+                    float inv_s = (float)(1.0 / sum_p);
+                    double sum_q2 = 0.0;
+                    for (auto& kv : q_dists[sk].items) {
+                        kv.second *= inv_s;
+                        sum_q2 += (double)kv.second * (double)kv.second;
+                    }
+                    double u = sm.sp.rand01(), acc_p = 0.0;
+                    uint32_t pick = TOPK - 1u;
+                    for (uint32_t c = 0; c < TOPK; ++c) {
+                        acc_p += q_dists[sk].items[c].second;
+                        if (u < acc_p) { pick = c; break; }
+                    }
+                    block_toks[1u + sk] = cids[pick];
+                    prev_tok = cids[pick];
+                    p_raw[sk] = std::clamp(std::sqrt(sum_q2), 0.12, 0.995);
+                    if (sk < 2u) {
+                        // Build q_alt_dist[sk] = q_dists[sk] with picked candidate removed and renormalized!
+                        q_alt_dist[sk].items.clear();
+                        q_alt_dist[sk].items.reserve(TOPK - 1u);
+                        double rem_p = 0.0;
+                        for (uint32_t c = 0; c < TOPK; ++c) {
+                            if (c == pick) continue;
+                            q_alt_dist[sk].items.push_back(q_dists[sk].items[c]);
+                            rem_p += q_dists[sk].items[c].second;
+                        }
+                        if (rem_p > 1e-6) {
+                            float inv_r = (float)(1.0 / rem_p);
+                            double sum_a2 = 0.0;
+                            for (auto& kv : q_alt_dist[sk].items) {
+                                kv.second *= inv_r;
+                                sum_a2 += (double)kv.second * (double)kv.second;
+                            }
+                            double u2 = sm.sp.rand01(), acc2 = 0.0;
+                            uint32_t pick2 = (uint32_t)q_alt_dist[sk].items.size() - 1u;
+                            for (uint32_t c = 0; c < q_alt_dist[sk].items.size(); ++c) {
+                                acc2 += q_alt_dist[sk].items[c].second;
+                                if (u2 < acc2) { pick2 = c; break; }
+                            }
+                            alt_tok[sk] = q_alt_dist[sk].items[pick2].first;
+                            alt_p_raw[sk] = std::clamp(std::sqrt(sum_a2) * rem_p, 0.02, 0.85);
+                        }
+                    }
+                }
+            }
+
+            const bool use_bayes = (bayes_prune_mode_ == 1) || (bayes_prune_mode_ == 2 && stochastic);
+            double cal = stochastic ? cal_alpha_s_ : cal_alpha_g_;
+            for (uint32_t sk = 0; sk < max_k; ++sk)
+                p_hat[sk] = std::clamp(cal * p_raw[sk], 0.02, 0.995);
+
+            double best_rate = -1.0;
+            uint32_t best_k = 1u;
+            if (use_bayes) {
+                double prod = 1.0, e_emit = 1.0;
+                for (uint32_t k = 1u; k <= max_k; ++k) {
+                    prod *= p_hat[k - 1u];
+                    e_emit += prod;
+                    double exp_t = t_df_ema_ + t_ver_ema_[k + 1u] + (1.0 - prod) * t_rb_ema_;
+                    double rate = e_emit / exp_t;
+                    if (rate > best_rate) { best_rate = rate; best_k = k; }
+                }
+                eff_K = best_k;
+            } else {
+                double cum_c = 1.0;
+                for (uint32_t sk = 0; sk < max_k; ++sk) {
+                    cum_c *= p_raw[sk];
+                    if (dflash_tau_ > 0.0f && sk >= 1u && cum_c < (double)dflash_tau_) {
+                        eff_K = sk;
+                        break;
+                    }
+                }
+                double prod = 1.0, e_emit = 1.0;
+                for (uint32_t k = 1u; k <= eff_K; ++k) { prod *= p_hat[k - 1u]; e_emit += prod; }
+                best_rate = e_emit / (t_df_ema_ + t_ver_ema_[eff_K + 1u] + (1.0 - prod) * t_rb_ema_);
+            }
+
+            // Adaptive 2-Branch Speculative Tree Selection (zero extra DFlash2 GPU pass, total B <= 8!)
+            bool use_tree = false;
+            uint32_t tree_fd = 0u, tree_L0 = eff_K, tree_L1 = 0u;
+            int32_t b1_toks[2][4];
+            double  b1_p_hat[2][4];
+            FilteredDist b1_q_dists[2][4];
+            uint32_t b1_max_ext[2] = {0u, 0u};
+
+            const bool allow_tree = (max_tree_br_ >= 2) || (max_tree_br_ == 0 && stochastic);
+            if (allow_tree && max_k >= 2u && start > 0u) {
+                double e_lin[8];
+                e_lin[0] = 1.0;
+                {
+                    double pr = 1.0;
+                    for (uint32_t k = 1u; k <= max_k; ++k) { pr *= p_hat[k - 1u]; e_lin[k] = e_lin[k - 1u] + pr; }
+                }
+                for (uint32_t fd = 0u; fd < 2u && fd < max_k; ++fd) {
+                    if (alt_tok[fd] < 0) continue;
+                    // Only worth rolling out Branch 1 if top-1 isn't already near-certain
+                    if (p_hat[fd] > 0.88) continue;
+                    uint32_t m_ext = std::min<uint32_t>(3u, max_k - fd);
+                    b1_max_ext[fd] = m_ext;
+                    b1_toks[fd][0] = alt_tok[fd];
+                    double p_alt_cond = std::clamp((cal * alt_p_raw[fd]) / std::max(0.05, 1.0 - p_hat[fd]), 0.02, 0.90);
+                    b1_p_hat[fd][0] = p_alt_cond;
+                    int32_t cur_pt = alt_tok[fd];
+                    for (uint32_t j = 1u; j < m_ext; ++j) {
+                        uint32_t sk = fd + j;
+                        double scores[TOPK]; int32_t cids[TOPK];
+                        uint32_t bc = 0; double bsc = -1e30;
+                        score_slot(sk, cur_pt, scores, cids, bc, bsc);
+                        if (!stochastic) {
+                            double se = 0.0;
+                            for (uint32_t c = 0; c < TOPK; ++c) se += std::exp(scores[c] - bsc);
+                            b1_toks[fd][j] = cids[bc];
+                            b1_p_hat[fd][j] = std::clamp(cal * (1.0 / se), 0.02, 0.995);
+                            cur_pt = cids[bc];
+                        } else {
+                            double inv_t = 1.0 / std::max((double)sm.sp.temperature, 1e-4);
+                            double sp_sum = 0.0;
+                            b1_q_dists[fd][j].items.resize(TOPK);
+                            for (uint32_t c = 0; c < TOPK; ++c) {
+                                double pr = std::exp((scores[c] - bsc) * inv_t);
+                                b1_q_dists[fd][j].items[c] = {cids[c], (float)pr};
+                                sp_sum += pr;
+                            }
+                            float inv_s = (float)(1.0 / sp_sum);
+                            double sq2 = 0.0;
+                            for (auto& kv : b1_q_dists[fd][j].items) { kv.second *= inv_s; sq2 += (double)kv.second * (double)kv.second; }
+                            double u = sm.sp.rand01(), ap = 0.0;
+                            uint32_t pk = TOPK - 1u;
+                            for (uint32_t c = 0; c < TOPK; ++c) { ap += b1_q_dists[fd][j].items[c].second; if (u < ap) { pk = c; break; } }
+                            b1_toks[fd][j] = cids[pk];
+                            b1_p_hat[fd][j] = std::clamp(cal * std::clamp(std::sqrt(sq2), 0.12, 0.995), 0.02, 0.995);
+                            cur_pt = cids[pk];
+                        }
+                    }
+                    double p_reach = (fd == 0u) ? 1.0 : p_hat[0];
+                    double p_enter_b1 = p_reach * (1.0 - p_hat[fd]) * p_alt_cond;
+                    double e_suf = 0.0, s_prod = 1.0;
+                    for (uint32_t l1 = 1u; l1 <= m_ext; ++l1) {
+                        if (l1 == 1u) { e_suf = 1.0; s_prod = 1.0; }
+                        else { s_prod *= b1_p_hat[fd][l1 - 1u]; e_suf += s_prod; }
+                        uint32_t max_l0 = std::min<uint32_t>(max_k, 7u - l1);
+                        for (uint32_t l0 = fd + 1u; l0 <= max_l0; ++l0) {
+                            uint32_t b_tot = 1u + l0 + l1;
+                            double e_tree = e_lin[l0] + p_enter_b1 * e_suf;
+                            double exp_t = t_df_ema_ + t_ver_ema_[b_tot] + tree_pen_ms_ + t_rb_ema_;
+                            double rate = e_tree / exp_t;
+                            if (rate > best_rate) {
+                                best_rate = rate;
+                                use_tree = true;
+                                tree_fd = fd;
+                                tree_L0 = l0;
+                                tree_L1 = l1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            uint32_t eff_B = use_tree ? (1u + tree_L0 + tree_L1) : (eff_K + 1u);
+            uint32_t b1_start = use_tree ? (1u + tree_L0) : 0u;
+            uint32_t tree_base_pos = use_tree ? start : 0u;
+            uint32_t tree_mask_lo = 0u, tree_mask_hi = 0u;
+
+            // Target Verify (eff_B tokens in ONE batched forward pass, capturing 8 DFlash taps + ping-pong GDN!)
+            int32_t* ti = (int32_t*)sc_tok_ids.cpu_ptr;
+            int32_t* si = (int32_t*)sc_slot_ids.cpu_ptr;
+            uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
+            if (!use_tree) {
+                for (uint32_t i = 0; i < eff_B; ++i) {
+                    ti[i] = block_toks[i]; si[i] = (int32_t)slot; pi[i] = start + i;
+                }
+            } else {
+                for (uint32_t i = 0; i <= tree_L0; ++i) {
+                    ti[i] = block_toks[i]; si[i] = (int32_t)slot; pi[i] = start + i;
+                    uint32_t m = (1u << (i + 1u)) - 1u;
+                    if (i < 4u) tree_mask_lo |= (m << (i * 8u));
+                    else        tree_mask_hi |= (m << ((i - 4u) * 8u));
+                }
+                uint32_t pref_mask = (1u << (tree_fd + 1u)) - 1u;
+                for (uint32_t j = 0; j < tree_L1; ++j) {
+                    uint32_t idx = b1_start + j;
+                    ti[idx] = b1_toks[tree_fd][j];
+                    si[idx] = (int32_t)slot;
+                    pi[idx] = start + tree_fd + 1u + j;
+                    uint32_t m = pref_mask | (((1u << (j + 1u)) - 1u) << b1_start);
+                    if (idx < 4u) tree_mask_lo |= (m << (idx * 8u));
+                    else          tree_mask_hi |= (m << ((idx - 4u) * 8u));
+                }
+            }
+            uint32_t in_mask  = sm.gdn_buf ? (1u << slot) : 0u;
+            uint32_t out_mask = sm.gdn_buf ? 0u : (1u << slot);
+
+            auto t_v0 = std::chrono::steady_clock::now();
+            mm_cmd_begin(ctx_);
+            mm_enc_begin(ctx_);
+            enc_forward_40layers(eff_B, eff_B, slot, start, false, in_mask, out_mask, true, true, true, 0, eff_B,
+                                 tree_base_pos, tree_mask_lo, tree_mask_hi, tree_fd, b1_start);
+            mm_enc_end(ctx_);
+            mm_cmd_submit_and_wait(ctx_, nullptr);
+            double dt_ver = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_v0).count();
+            if (!use_tree && eff_B >= 2u && eff_B <= 8u) {
+                if (!t_ver_cal_) {
+                    double ratio = std::clamp(dt_ver / t_ver_ema_[eff_B], 0.25, 4.0);
+                    for (uint32_t b = 1u; b <= 8u; ++b) t_ver_ema_[b] *= ratio;
+                    t_ver_cal_ = true;
+                }
+                t_ver_ema_[eff_B] = 0.85 * t_ver_ema_[eff_B] + 0.15 * dt_ver;
+                for (uint32_t b = 2u; b <= 8u; ++b)
+                    if (t_ver_ema_[b] < t_ver_ema_[b - 1u] + 0.15) t_ver_ema_[b] = t_ver_ema_[b - 1u] + 0.15;
+            }
+
+            uint32_t acc = 0;
+            uint32_t b0_acc = 0;
+            int32_t bonus = 0;
+            bool won_b1 = false;
+            uint32_t check_K = use_tree ? tree_L0 : eff_K;
+
+            if (!stochastic) {
+                const int32_t* targ = (const int32_t*)sc_argmax_out.cpu_ptr;
+                while (acc < check_K && block_toks[1u + acc] == targ[acc]) {
+                    out_toks[acc] = block_toks[1u + acc];
+                    ++acc;
+                }
+                b0_acc = acc;
+                if (use_tree && acc == tree_fd && targ[tree_fd] == b1_toks[tree_fd][0]) {
+                    won_b1 = true;
+                    out_toks[acc++] = b1_toks[tree_fd][0];
+                    uint32_t j = 0;
+                    while (j + 1u < tree_L1 && b1_toks[tree_fd][j + 1u] == targ[b1_start + j]) {
+                        out_toks[acc++] = b1_toks[tree_fd][j + 1u];
+                        ++j;
+                    }
+                    bonus = targ[b1_start + j];
+                    out_toks[acc] = bonus;
+                } else {
+                    bonus = targ[acc];
+                    out_toks[acc] = bonus;
+                }
+            } else {
+                bool rejected = false;
+                for (uint32_t i = 0; i < check_K; ++i) {
+                    const float* lg = (const float*)sc_logits.cpu_ptr + (uint64_t)i * Qwen36Config::VOCAB_SIZE;
+                    auto p_dist = build_filtered_dist(lg, Qwen36Config::VOCAB_SIZE, sm.sp.temperature, sm.sp.top_k, sm.sp.top_p);
+                    int32_t dt = block_toks[1u + i];
+                    float pv = dist_prob(p_dist, dt);
+                    float qv = dist_prob(q_dists[i], dt);
+                    float ratio = (qv > 0.0f) ? std::min(1.0f, pv / qv) : 0.0f;
+                    if (sm.sp.rand01() <= ratio) {
+                        out_toks[acc++] = dt;
+                    } else {
+                        b0_acc = acc;
+                        if (use_tree && i == tree_fd && !q_alt_dist[tree_fd].items.empty()) {
+                            // Exact 2-candidate sequential Leviathan-Chen (100% mathematically lossless!)
+                            auto p_res = build_residual_dist(p_dist, q_dists[i]);
+                            int32_t dt2 = b1_toks[tree_fd][0];
+                            float pv2 = dist_prob(p_res, dt2);
+                            float qv2 = dist_prob(q_alt_dist[tree_fd], dt2);
+                            float ratio2 = (qv2 > 0.0f) ? std::min(1.0f, pv2 / qv2) : 0.0f;
+                            if (sm.sp.rand01() <= ratio2) {
+                                won_b1 = true;
+                                out_toks[acc++] = dt2;
+                                bool b1_rej = false;
+                                for (uint32_t j = 0; j + 1u < tree_L1; ++j) {
+                                    const float* lg2 = (const float*)sc_logits.cpu_ptr + (uint64_t)(b1_start + j) * Qwen36Config::VOCAB_SIZE;
+                                    auto p2 = build_filtered_dist(lg2, Qwen36Config::VOCAB_SIZE, sm.sp.temperature, sm.sp.top_k, sm.sp.top_p);
+                                    int32_t bt = b1_toks[tree_fd][j + 1u];
+                                    float pb = dist_prob(p2, bt);
+                                    float qb = dist_prob(b1_q_dists[tree_fd][j + 1u], bt);
+                                    float rb = (qb > 0.0f) ? std::min(1.0f, pb / qb) : 0.0f;
+                                    if (sm.sp.rand01() <= rb) { out_toks[acc++] = bt; }
+                                    else { bonus = sample_residual(p2, b1_q_dists[tree_fd][j + 1u], sm.sp); out_toks[acc] = bonus; b1_rej = true; break; }
+                                }
+                                if (!b1_rej) {
+                                    const float* lg_end = (const float*)sc_logits.cpu_ptr + (uint64_t)(b1_start + tree_L1 - 1u) * Qwen36Config::VOCAB_SIZE;
+                                    auto p_end = build_filtered_dist(lg_end, Qwen36Config::VOCAB_SIZE, sm.sp.temperature, sm.sp.top_k, sm.sp.top_p);
+                                    bonus = sample_dist(p_end, sm.sp);
+                                    out_toks[acc] = bonus;
+                                }
+                            } else {
+                                bonus = sample_residual(p_res, q_alt_dist[tree_fd], sm.sp);
+                                out_toks[acc] = bonus;
+                            }
+                        } else {
+                            bonus = sample_residual(p_dist, q_dists[i], sm.sp);
+                            out_toks[acc] = bonus;
+                        }
+                        rejected = true;
+                        break;
+                    }
+                }
+                if (!rejected) {
+                    b0_acc = acc;
+                    const float* lg = (const float*)sc_logits.cpu_ptr + (uint64_t)check_K * Qwen36Config::VOCAB_SIZE;
+                    auto p_last = build_filtered_dist(lg, Qwen36Config::VOCAB_SIZE, sm.sp.temperature, sm.sp.top_k, sm.sp.top_p);
+                    bonus = sample_dist(p_last, sm.sp);
+                    out_toks[acc] = bonus;
+                }
+            }
+
+            if (use_bayes && check_K > 0u) {
+                uint32_t m_obs = std::min(check_K, b0_acc + 1u);
+                double err = 0.0;
+                for (uint32_t j = 0; j < m_obs; ++j) err += ((j < b0_acc) ? 1.0 : 0.0) - p_hat[j];
+                double& cal_ref = stochastic ? cal_alpha_s_ : cal_alpha_g_;
+                cal_ref = std::clamp(cal_ref + 0.015 * (err / (double)m_obs), 0.60, 1.35);
+            }
+
+            uint32_t n_emit = acc + 1u;
+            if (!use_tree && n_emit == eff_B) {
+                sm.gdn_buf ^= 1u;
+                sm.pending_gdn_commit = 0;
+                sm.pending_gdn_use_map = false;
+                sm.pending_fa_copy_cnt = 0;
+                sm.pending_df_use_map = false;
+                sm.pending_df_row_off = 0;
+            } else if (!won_b1) {
+                sm.pending_gdn_commit = n_emit;
+                sm.pending_gdn_row_off = 0;
+                sm.pending_gdn_use_map = false;
+                sm.pending_fa_copy_cnt = 0;
+                sm.pending_df_use_map = false;
+                sm.pending_df_row_off = 0;
+            } else {
+                // Branch 1 won! Map rows [0..tree_fd, b1_start..b1_start+(n_emit - tree_fd - 2)]
+                uint32_t map_lo = 0u, map_hi = 0u;
+                uint32_t n_pref = tree_fd + 1u;
+                for (uint32_t j = 0; j < n_emit; ++j) {
+                    uint32_t r_idx = (j < n_pref) ? j : (b1_start + (j - n_pref));
+                    sm.pending_df_rows[j] = r_idx;
+                    if (j < 4u) map_lo |= (r_idx << (j * 8u));
+                    else        map_hi |= (r_idx << ((j - 4u) * 8u));
+                }
+                sm.pending_gdn_commit = n_emit;
+                sm.pending_gdn_row_off = 0;
+                sm.pending_gdn_use_map = true;
+                sm.pending_gdn_map_lo = map_lo;
+                sm.pending_gdn_map_hi = map_hi;
+                sm.pending_df_use_map = true;
+                sm.pending_df_row_off = 0;
+                sm.pending_fa_copy_cnt = (n_emit > n_pref) ? (n_emit - n_pref) : 0u;
+                sm.pending_fa_src_pos = start + b1_start;
+                sm.pending_fa_dst_pos = start + n_pref;
+            }
+            sm.pos = start + n_emit;
+            sm.pending_df_pos = start;
+            sm.pending_df_cnt = n_emit;
+            sm.df_len = start + n_emit;
+            sm.last_tok = bonus;
+
+            spec_stats_.cycles += 1;
+            spec_stats_.proposed += (use_tree ? (tree_L0 + tree_L1) : eff_K);
+            spec_stats_.accepted += acc;
+            spec_stats_.emitted += n_emit;
+            *out_cnt = (int32_t)n_emit;
+            return 0;
+        }
+
+        // 2. Fallback to Built-in MTP or AR B=1!
+        flush_slot_pending(slot);
+        uint32_t K = (!use_dflash_ && use_mtp_ && W_.mtp.present && sm.mtp_primed &&
+                      sm.mtp_pos + 1 == sm.pos && sm.pos + mtp_k_ + 2 < max_ctx_ && rem_tokens > 1)
+                         ? std::min<uint32_t>(mtp_k_, (uint32_t)rem_tokens - 1) : 0u;
+
+        if (K == 0) {
+            ((int32_t*)sc_tok_ids.cpu_ptr)[0] = sm.last_tok;
+            ((int32_t*)sc_slot_ids.cpu_ptr)[0] = (int32_t)slot;
+            ((uint32_t*)sc_pos_ids.cpu_ptr)[0] = sm.pos;
+            uint32_t mask = sm.gdn_buf ? (1u << slot) : 0u;
+            mm_cmd_begin(ctx_);
+            mm_enc_begin(ctx_);
+            enc_forward_40layers(1, 1, slot, sm.pos, false, mask, mask, false, false, true, 0, 1);
+            mm_enc_end(ctx_);
+            mm_cmd_submit_and_wait(ctx_, nullptr);
+            sm.pos += 1;
+            int32_t nxt = sample_row(0, sm.sp);
+            sm.last_tok = nxt;
+            out_toks[0] = nxt;
+            *out_cnt = 1;
+            return 0;
+        }
+
+        // Built-in 4-bit MTP cycle (single-CB greedy!)
+        uint32_t B = K + 1;
+        int32_t draft_toks[8];
+        draft_toks[0] = sm.last_tok;
+        bool stochastic = (sm.sp.temperature > 1e-5f);
+        std::vector<FilteredDist> draft_dists(K);
+        uint32_t in_mask  = sm.gdn_buf ? (1u << slot) : 0u;
+        uint32_t out_mask = sm.gdn_buf ? 0u : (1u << slot);
+
+        if (!stochastic) {
+            int32_t* ti = (int32_t*)sc_tok_ids.cpu_ptr;
+            int32_t* si = (int32_t*)sc_slot_ids.cpu_ptr;
+            uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
+            ti[0] = sm.last_tok;
+            for (uint32_t i = 0; i < B; ++i) { si[i] = (int32_t)slot; pi[i] = sm.pos + i; }
+            for (uint32_t d = 0; d < K; ++d) pi[16u + d] = sm.mtp_pos + d;
+            mm_cmd_begin(ctx_);
+            mm_enc_begin(ctx_);
+            uint64_t cur_h = slot_h_last[slot].gpu_addr;
+            for (uint32_t d = 0; d < K; ++d) {
+                enc_mtp_step(cur_h, 1, false, sm.mtp_pos + d, slot, true,
+                             sc_tok_ids.gpu_addr + (uint64_t)d * 4ull,
+                             sc_pos_ids.gpu_addr + (uint64_t)(16u + d) * 4ull, true, d + 1u);
+                cur_h = sc_mtp_h.gpu_addr;
+            }
+            enc_forward_40layers(B, B, slot, sm.pos, false, in_mask, out_mask, true, false, true, 0, B);
+            mm_enc_end(ctx_);
+            mm_cmd_submit_and_wait(ctx_, nullptr);
+            for (uint32_t i = 0; i < B; ++i) draft_toks[i] = ti[i];
+        } else {
+            uint64_t cur_h = slot_h_last[slot].gpu_addr;
+            for (uint32_t d = 0; d < K; ++d) {
+                ((int32_t*)sc_mtp_toks.cpu_ptr)[0] = draft_toks[d];
+                ((int32_t*)sc_slot_ids.cpu_ptr)[0] = (int32_t)slot;
+                ((uint32_t*)sc_pos_ids.cpu_ptr)[0] = sm.mtp_pos + d;
+                mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
+                enc_mtp_step(cur_h, 1, false, sm.mtp_pos + d, slot, true);
+                mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+                draft_dists[d] = build_filtered_dist((const float*)sc_logits.cpu_ptr, Qwen36Config::VOCAB_SIZE, sm.sp.temperature, sm.sp.top_k, sm.sp.top_p);
+                draft_toks[d + 1] = sample_dist(draft_dists[d], sm.sp);
+                cur_h = sc_mtp_h.gpu_addr;
+            }
+            int32_t* ti = (int32_t*)sc_tok_ids.cpu_ptr;
+            int32_t* si = (int32_t*)sc_slot_ids.cpu_ptr;
+            uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
+            for (uint32_t i = 0; i < B; ++i) { ti[i] = draft_toks[i]; si[i] = (int32_t)slot; pi[i] = sm.pos + i; }
+            mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
+            enc_forward_40layers(B, B, slot, sm.pos, false, in_mask, out_mask, true, false, true, 0, B);
+            mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+        }
+
+        uint32_t n_acc = 0;
+        int32_t bonus = 0;
+        if (!stochastic) {
+            const int32_t* targ = (const int32_t*)sc_argmax_out.cpu_ptr;
+            while (n_acc < K && targ[n_acc] == draft_toks[n_acc + 1]) { out_toks[n_acc] = draft_toks[n_acc + 1]; ++n_acc; }
+            bonus = targ[n_acc];
+            out_toks[n_acc] = bonus;
+        } else {
+            bool rej = false;
+            for (uint32_t d = 0; d < K; ++d) {
+                const float* lg = (const float*)sc_logits.cpu_ptr + (uint64_t)d * Qwen36Config::VOCAB_SIZE;
+                auto p_dist = build_filtered_dist(lg, Qwen36Config::VOCAB_SIZE, sm.sp.temperature, sm.sp.top_k, sm.sp.top_p);
+                int32_t dt = draft_toks[d + 1];
+                float pv = dist_prob(p_dist, dt), qv = dist_prob(draft_dists[d], dt);
+                float ratio = (qv > 0.0f) ? std::min(1.0f, pv / qv) : 0.0f;
+                if (sm.sp.rand01() <= ratio) out_toks[n_acc++] = dt;
+                else { bonus = sample_residual(p_dist, draft_dists[d], sm.sp); out_toks[n_acc] = bonus; rej = true; break; }
+            }
+            if (!rej) { bonus = sample_row(K, sm.sp); out_toks[n_acc] = bonus; }
+        }
+
+        uint32_t n_emit = n_acc + 1;
+        bool need_gdn = (n_emit < B), need_mtp = (n_emit > 1);
+        if (!need_gdn) sm.gdn_buf ^= 1u;
+        if (need_gdn || need_mtp) {
+            if (need_mtp) {
+                int32_t* mt = (int32_t*)sc_mtp_toks.cpu_ptr;
+                int32_t* msi = (int32_t*)sc_slot_ids.cpu_ptr;
+                uint32_t* mpi = (uint32_t*)sc_pos_ids.cpu_ptr;
+                for (uint32_t i = 0; i < n_emit - 1; ++i) { mt[i] = out_toks[i]; msi[i] = (int32_t)slot; mpi[i] = sm.pos + i; }
+            }
+            mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
+            if (need_gdn) enc_gdn_commit_prefix(slot, n_emit, 0);
+            if (need_mtp) enc_mtp_step(sc_h.gpu_addr, n_emit - 1, false, sm.pos, slot, false);
+            mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+        }
+        std::memcpy(slot_h_last[slot].cpu_ptr,
+                    (const uint8_t*)sc_h.cpu_ptr + (size_t)(n_emit - 1) * Qwen36Config::H * 2ull,
+                    Qwen36Config::H * 2ull);
+        sm.pos += n_emit;
+        sm.mtp_pos = sm.pos - 1;
+        sm.last_tok = bonus;
+        spec_stats_.cycles += 1; spec_stats_.proposed += K; spec_stats_.accepted += n_acc; spec_stats_.emitted += n_emit;
+        *out_cnt = (int32_t)n_emit;
+        return 0;
+    }
+
+    // ---- Batched c2..c4 Concurrent Decode (Batched Lossless DFlash2 up to B=32 NAX, or Batched AR!) ----
+    int step_batch(const int32_t* slot_list, int32_t n_slots, int32_t* out_toks, int32_t* out_cnts) {
+        if (n_slots <= 0 || n_slots > (int32_t)MAX_SLOTS) return -1;
+        uint32_t B_streams = (uint32_t)n_slots;
+
+        bool can_mtp = (use_mtp_ && W_.mtp.present && c4_mtp_k_ >= 1u && c4_mtp_k_ <= 3u);
+        for (uint32_t i = 0; i < B_streams && can_mtp; ++i) {
+            uint32_t s = (uint32_t)slot_list[i];
+            if (!slots_[s].mtp_primed || slots_[s].mtp_pos + 1u != slots_[s].pos ||
+                slots_[s].sp.temperature > 1e-5f || slots_[s].pos + c4_mtp_k_ + 3u >= max_ctx_) {
+                can_mtp = false;
+            }
+        }
+
+        if (can_mtp) {
+            uint32_t K = c4_mtp_k_;
+            uint32_t BS = K + 1u;
+            uint32_t B_tot = B_streams * BS;
+
+            uint32_t B_ref = 0;
+            int32_t* rtok = (int32_t*)sc_mtp_ref_toks.cpu_ptr;
+            int32_t* rslt = (int32_t*)sc_mtp_ref_slots.cpu_ptr;
+            uint32_t* rpos = (uint32_t*)sc_mtp_ref_pos.cpu_ptr;
+            for (uint32_t i = 0; i < B_streams; ++i) {
+                uint32_t s = (uint32_t)slot_list[i];
+                uint32_t rc = slots_[s].pending_mtp_cnt;
+                if (rc > 0) {
+                    std::memcpy((uint8_t*)sc_mtp_ref_h.cpu_ptr + (size_t)B_ref * Qwen36Config::H * 2ull,
+                                slot_mtp_ref_h[s].cpu_ptr, (size_t)rc * Qwen36Config::H * 2ull);
+                    for (uint32_t j = 0; j < rc; ++j) {
+                        rtok[B_ref + j] = slots_[s].pending_mtp_toks[j];
+                        rslt[B_ref + j] = (int32_t)s;
+                        rpos[B_ref + j] = slots_[s].pending_mtp_pos[j];
+                    }
+                    B_ref += rc;
+                    slots_[s].pending_mtp_cnt = 0;
+                }
+            }
+
+            int32_t* ti = (int32_t*)sc_tok_ids.cpu_ptr;
+            int32_t* si = (int32_t*)sc_slot_ids.cpu_ptr;
+            uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
+            int32_t* btok = (int32_t*)sc_mtp_btoks.cpu_ptr;
+            int32_t* bslt = (int32_t*)sc_mtp_bslots.cpu_ptr;
+            uint32_t* bpos = (uint32_t*)sc_mtp_bpos.cpu_ptr;
+            uint32_t in_mask = 0u;
+            uint32_t starts[MAX_SLOTS];
+            for (uint32_t i = 0; i < B_streams; ++i) {
+                uint32_t s = (uint32_t)slot_list[i];
+                starts[i] = slots_[s].pos;
+                if (slots_[s].gdn_buf) in_mask |= (1u << s);
+                std::memcpy((uint8_t*)sc_mtp_h_in.cpu_ptr + (size_t)i * Qwen36Config::H * 2ull,
+                            slot_h_last[s].cpu_ptr, Qwen36Config::H * 2ull);
+                ti[i * BS] = slots_[s].last_tok;
+                btok[i] = slots_[s].last_tok;
+                bslt[i] = (int32_t)s;
+                for (uint32_t d = 0; d < K; ++d) bpos[d * B_streams + i] = slots_[s].mtp_pos + d;
+                for (uint32_t k = 0; k < BS; ++k) {
+                    si[i * BS + k] = (int32_t)s;
+                    pi[i * BS + k] = starts[i] + k;
+                }
+            }
+            uint32_t out_mask = (~in_mask) & ((1u << MAX_SLOTS) - 1u);
+
+            mm_cmd_begin(ctx_);
+            mm_enc_begin(ctx_);
+            for (uint32_t i = 0; i < B_streams; ++i) {
+                uint32_t s = (uint32_t)slot_list[i];
+                if (slots_[s].pending_gdn_commit > 0) {
+                    enc_gdn_commit_prefix(s, slots_[s].pending_gdn_commit, slots_[s].pending_gdn_row_off);
+                    slots_[s].pending_gdn_commit = 0;
+                }
+            }
+            if (B_ref > 0) {
+                enc_mtp_step(sc_mtp_ref_h.gpu_addr, B_ref, false, 0, 0, false,
+                             sc_mtp_ref_toks.gpu_addr, sc_mtp_ref_pos.gpu_addr, false, 0, sc_mtp_ref_slots.gpu_addr);
+            }
+            uint64_t cur_h = sc_mtp_h_in.gpu_addr;
+            for (uint32_t d = 0; d < K; ++d) {
+                enc_mtp_step(cur_h, B_streams, false, 0, 0, true,
+                             sc_mtp_btoks.gpu_addr + (uint64_t)(d * B_streams) * 4ull,
+                             sc_mtp_bpos.gpu_addr + (uint64_t)(d * B_streams) * 4ull,
+                             true, 0, sc_mtp_bslots.gpu_addr,
+                             BS, 1u + d,
+                             sc_mtp_btoks.gpu_addr + (uint64_t)((d + 1u) * B_streams) * 4ull);
+                cur_h = sc_mtp_h.gpu_addr;
+            }
+            enc_forward_40layers(B_tot, BS, 0, 0, false, in_mask, out_mask, true, false, true, 0, B_tot);
+            mm_enc_end(ctx_);
+            mm_cmd_submit_and_wait(ctx_, nullptr);
+
+            const int32_t* targ = (const int32_t*)sc_argmax_out.cpu_ptr;
+            for (uint32_t i = 0; i < B_streams; ++i) {
+                uint32_t s = (uint32_t)slot_list[i];
+                uint32_t base = i * BS;
+                int32_t* out_s = out_toks + i * 8u;
+                uint32_t acc = 0;
+                while (acc < K && ti[base + 1u + acc] == targ[base + acc]) {
+                    out_s[acc] = ti[base + 1u + acc];
+                    ++acc;
+                }
+                int32_t bonus = targ[base + acc];
+                out_s[acc] = bonus;
+                uint32_t n_emit = acc + 1u;
+                out_cnts[i] = (int32_t)n_emit;
+
+                if (n_emit == BS) {
+                    slots_[s].gdn_buf ^= 1u;
+                    slots_[s].pending_gdn_commit = 0;
+                } else {
+                    slots_[s].pending_gdn_commit = n_emit;
+                    slots_[s].pending_gdn_row_off = base;
+                }
+                std::memcpy(slot_h_last[s].cpu_ptr,
+                            (const uint8_t*)sc_h.cpu_ptr + (size_t)(base + n_emit - 1u) * Qwen36Config::H * 2ull,
+                            Qwen36Config::H * 2ull);
+                if (n_emit > 1u) {
+                    uint32_t rc = n_emit - 1u;
+                    slots_[s].pending_mtp_cnt = rc;
+                    std::memcpy(slot_mtp_ref_h[s].cpu_ptr,
+                                (const uint8_t*)sc_h.cpu_ptr + (size_t)base * Qwen36Config::H * 2ull,
+                                (size_t)rc * Qwen36Config::H * 2ull);
+                    for (uint32_t j = 0; j < rc; ++j) {
+                        slots_[s].pending_mtp_toks[j] = out_s[j];
+                        slots_[s].pending_mtp_pos[j] = starts[i] + j;
+                    }
+                }
+                slots_[s].pos = starts[i] + n_emit;
+                slots_[s].mtp_pos = slots_[s].pos - 1u;
+                slots_[s].last_tok = bonus;
+                spec_stats_.cycles += 1; spec_stats_.proposed += K; spec_stats_.accepted += acc; spec_stats_.emitted += n_emit;
+            }
+            return 0;
+        }
+
+        bool can_df = (use_dflash_ && W_.dflash.loaded && c4_verify_b_ >= 2u);
+        for (uint32_t i = 0; i < B_streams && can_df; ++i) {
+            uint32_t s = (uint32_t)slot_list[i];
+            if (slots_[s].df_len != slots_[s].pos || slots_[s].pos + Qwen36Config::DF_BLOCK + 2 >= max_ctx_) can_df = false;
+        }
+
+        if (can_df) {
+            constexpr uint32_t DF_BS = Qwen36Config::DF_BLOCK;
+            constexpr uint32_t DF_K  = DF_BS - 1u;
+            uint32_t BS_cap = std::min<uint32_t>(DF_BS, std::max<uint32_t>(2u, c4_verify_b_));
+            uint32_t K_cap  = BS_cap - 1u;
+            constexpr uint32_t TOPK = Qwen36Config::DF_SEL_TOPK;
+            constexpr uint32_t RANK = Qwen36Config::DF_SEL_RANK;
+
+            int32_t anchors[MAX_SLOTS];
+            uint32_t starts[MAX_SLOTS];
+            for (uint32_t i = 0; i < B_streams; ++i) {
+                uint32_t s = (uint32_t)slot_list[i];
+                anchors[i] = slots_[s].last_tok;
+                starts[i]  = slots_[s].pos;
+            }
+
+            auto t_df0 = std::chrono::steady_clock::now();
+            dflash2_draft_batch(slot_list, anchors, starts, B_streams);
+            double dt_df = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_df0).count();
+            t_df_b_ema_[B_streams] = 0.85 * t_df_b_ema_[B_streams] + 0.15 * dt_df;
+
+            const float* tk_vals    = (const float*)sc_df_topk_val.cpu_ptr;
+            const int32_t* tk_ids   = (const int32_t*)sc_df_topk_id.cpu_ptr;
+            const uint16_t* g_all   = (const uint16_t*)sc_df_sel_h.cpu_ptr;
+            const uint16_t* pred_cb = (const uint16_t*)W_.dflash.sel_pred_cb.cpu_ptr;
+            const uint16_t* succ_cb = (const uint16_t*)W_.dflash.sel_succ_cb.cpu_ptr;
+
+            int32_t cand_toks[MAX_SLOTS][DF_BS];
+            double p_hat_b[MAX_SLOTS][DF_K];
+            std::vector<std::vector<FilteredDist>> q_dists(B_streams, std::vector<FilteredDist>(K_cap));
+
+            for (uint32_t i = 0; i < B_streams; ++i) {
+                uint32_t s = (uint32_t)slot_list[i];
+                cand_toks[i][0] = anchors[i];
+                int32_t prev_tok = anchors[i];
+                bool stochastic = (slots_[s].sp.temperature > 1e-5f);
+                double cal = stochastic ? cal_alpha_s_ : cal_alpha_g_;
+                for (uint32_t sk = 0; sk < K_cap; ++sk) {
+                    uint32_t row = i * DF_K + sk;
+                    float q_vec[RANK];
+                    const uint16_t* p_row = pred_cb + (size_t)prev_tok * RANK;
+                    const uint16_t* g_row = g_all + (size_t)row * RANK;
+                    for (uint32_t r = 0; r < RANK; ++r)
+                        q_vec[r] = bf16_bits_to_f32(p_row[r]) * bf16_bits_to_f32(g_row[r]);
+
+                    double scores[TOPK];
+                    int32_t cids[TOPK];
+                    uint32_t best_c = 0;
+                    double best_sc = -1e30;
+                    for (uint32_t c = 0; c < TOPK; ++c) {
+                        int32_t cid = tk_ids[row * TOPK + c];
+                        cids[c] = cid;
+                        const uint16_t* s_row = succ_cb + (size_t)cid * RANK;
+                        float dv = 0.0f;
+                        for (uint32_t r = 0; r < RANK; ++r) dv += q_vec[r] * bf16_bits_to_f32(s_row[r]);
+                        double sc = (double)tk_vals[row * TOPK + c] + (double)dv;
+                        scores[c] = sc;
+                        if (sc > best_sc) { best_sc = sc; best_c = c; }
+                    }
+                    double pr_raw = 0.5;
+                    if (!stochastic) {
+                        double sum_e = 0.0;
+                        for (uint32_t c = 0; c < TOPK; ++c) sum_e += std::exp(scores[c] - best_sc);
+                        pr_raw = 1.0 / sum_e;
+                        cand_toks[i][1u + sk] = cids[best_c];
+                        prev_tok = cids[best_c];
+                    } else {
+                        double inv_t = 1.0 / std::max((double)slots_[s].sp.temperature, 1e-4);
+                        double sum_p = 0.0;
+                        q_dists[i][sk].items.resize(TOPK);
+                        for (uint32_t c = 0; c < TOPK; ++c) {
+                            double pr = std::exp((scores[c] - best_sc) * inv_t);
+                            q_dists[i][sk].items[c] = {cids[c], (float)pr};
+                            sum_p += pr;
+                        }
+                        float inv_s = (float)(1.0 / sum_p);
+                        double sum_q2 = 0.0;
+                        for (auto& kv : q_dists[i][sk].items) {
+                            kv.second *= inv_s;
+                            sum_q2 += (double)kv.second * (double)kv.second;
+                        }
+                        double u = slots_[s].sp.rand01(), acc_p = 0.0;
+                        uint32_t pick = TOPK - 1u;
+                        for (uint32_t c = 0; c < TOPK; ++c) {
+                            acc_p += q_dists[i][sk].items[c].second;
+                            if (u < acc_p) { pick = c; break; }
+                        }
+                        cand_toks[i][1u + sk] = cids[pick];
+                        prev_tok = cids[pick];
+                        pr_raw = std::clamp(std::sqrt(sum_q2), 0.12, 0.995);
+                    }
+                    p_hat_b[i][sk] = std::clamp(cal * pr_raw, 0.02, 0.995);
+                }
+            }
+
+            uint32_t BS = BS_cap;
+            if (c4_bayes_prune_ != 0 && BS_cap > 3u) {
+                double best_rate = -1.0;
+                uint32_t best_bs = 3u;
+                for (uint32_t bs = 3u; bs <= BS_cap; ++bs) {
+                    uint32_t k_try = bs - 1u;
+                    double e_tot = 0.0;
+                    double rb_exp = 0.0;
+                    for (uint32_t i = 0; i < B_streams; ++i) {
+                        double prod = 1.0, ei = 1.0;
+                        for (uint32_t j = 0; j < k_try; ++j) { prod *= p_hat_b[i][j]; ei += prod; }
+                        e_tot += ei;
+                        rb_exp += (1.0 - prod) * t_rb_ema_;
+                    }
+                    double rate = e_tot / (t_df_b_ema_[B_streams] + t_ver_b_ema_[B_streams][bs] + rb_exp);
+                    if (rate > best_rate) { best_rate = rate; best_bs = bs; }
+                }
+                BS = best_bs;
+            }
+            uint32_t K = BS - 1u;
+            uint32_t B_tot = B_streams * BS;
+
+            int32_t block_toks[MAX_VERIFY_B];
+            int32_t* si = (int32_t*)sc_slot_ids.cpu_ptr;
+            uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
+            uint32_t in_mask = 0u;
+            for (uint32_t i = 0; i < B_streams; ++i) {
+                uint32_t s = (uint32_t)slot_list[i];
+                if (slots_[s].gdn_buf) in_mask |= (1u << s);
+                for (uint32_t k = 0; k < BS; ++k) {
+                    block_toks[i * BS + k] = cand_toks[i][k];
+                    si[i * BS + k] = (int32_t)s;
+                    pi[i * BS + k] = starts[i] + k;
+                }
+            }
+            std::memcpy(sc_tok_ids.cpu_ptr, block_toks, B_tot * sizeof(int32_t));
+            uint32_t out_mask = (~in_mask) & ((1u << MAX_SLOTS) - 1u);
+
+            auto t_v0 = std::chrono::steady_clock::now();
+            mm_cmd_begin(ctx_);
+            mm_enc_begin(ctx_);
+            enc_forward_40layers(B_tot, BS, 0, 0, false, in_mask, out_mask, true, true, true, 0, B_tot);
+            mm_enc_end(ctx_);
+            mm_cmd_submit_and_wait(ctx_, nullptr);
+            double dt_ver = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_v0).count();
+            if (BS >= 2u && BS <= 8u) {
+                if (!t_ver_b_cal_[B_streams]) {
+                    double ratio = std::clamp(dt_ver / t_ver_b_ema_[B_streams][BS], 0.25, 4.0);
+                    for (uint32_t b = 1u; b <= 8u; ++b) t_ver_b_ema_[B_streams][b] *= ratio;
+                    t_ver_b_cal_[B_streams] = true;
+                }
+                t_ver_b_ema_[B_streams][BS] = 0.85 * t_ver_b_ema_[B_streams][BS] + 0.15 * dt_ver;
+                for (uint32_t b = 2u; b <= 8u; ++b)
+                    if (t_ver_b_ema_[B_streams][b] < t_ver_b_ema_[B_streams][b - 1u] + 0.25)
+                        t_ver_b_ema_[B_streams][b] = t_ver_b_ema_[B_streams][b - 1u] + 0.25;
+            }
+
+            const int32_t* targ = (const int32_t*)sc_argmax_out.cpu_ptr;
+            for (uint32_t i = 0; i < B_streams; ++i) {
+                uint32_t s = (uint32_t)slot_list[i];
+                uint32_t base = i * BS;
+                int32_t* out_s = out_toks + i * 8u;
+                uint32_t acc = 0;
+                int32_t bonus = 0;
+                bool stochastic = (slots_[s].sp.temperature > 1e-5f);
+                if (!stochastic) {
+                    while (acc < K && block_toks[base + 1u + acc] == targ[base + acc]) {
+                        out_s[acc] = block_toks[base + 1u + acc];
+                        ++acc;
+                    }
+                    bonus = targ[base + acc];
+                    out_s[acc] = bonus;
+                } else {
+                    bool rej = false;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        const float* lg = (const float*)sc_logits.cpu_ptr + (uint64_t)(base + k) * Qwen36Config::VOCAB_SIZE;
+                        auto p_dist = build_filtered_dist(lg, Qwen36Config::VOCAB_SIZE, slots_[s].sp.temperature, slots_[s].sp.top_k, slots_[s].sp.top_p);
+                        int32_t dt = block_toks[base + 1u + k];
+                        float pv = dist_prob(p_dist, dt), qv = dist_prob(q_dists[i][k], dt);
+                        float ratio = (qv > 0.0f) ? std::min(1.0f, pv / qv) : 0.0f;
+                        if (slots_[s].sp.rand01() <= ratio) out_s[acc++] = dt;
+                        else { bonus = sample_residual(p_dist, q_dists[i][k], slots_[s].sp); out_s[acc] = bonus; rej = true; break; }
+                    }
+                    if (!rej) { bonus = sample_row(base + K, slots_[s].sp); out_s[acc] = bonus; }
+                }
+                if (bayes_prune_mode_ != 0 && K > 0u) {
+                    uint32_t m_obs = std::min(K, acc + 1u);
+                    double err = 0.0;
+                    for (uint32_t j = 0; j < m_obs; ++j) err += ((j < acc) ? 1.0 : 0.0) - p_hat_b[i][j];
+                    double& cal = stochastic ? cal_alpha_s_ : cal_alpha_g_;
+                    cal = std::clamp(cal + 0.010 * (err / (double)m_obs), 0.60, 1.35);
+                }
+                uint32_t n_emit = acc + 1u;
+                out_cnts[i] = (int32_t)n_emit;
+                if (n_emit == BS) {
+                    slots_[s].gdn_buf ^= 1u;
+                    slots_[s].pending_gdn_commit = 0;
+                } else {
+                    slots_[s].pending_gdn_commit = n_emit;
+                    slots_[s].pending_gdn_row_off = base;
+                }
+                slots_[s].pos = starts[i] + n_emit;
+                slots_[s].pending_df_row_off = base;
+                slots_[s].pending_df_pos = starts[i];
+                slots_[s].pending_df_cnt = n_emit;
+                slots_[s].df_len = starts[i] + n_emit;
+                slots_[s].last_tok = bonus;
+                spec_stats_.cycles += 1; spec_stats_.proposed += K; spec_stats_.accepted += acc; spec_stats_.emitted += n_emit;
+            }
+            return 0;
+        }
+
+        // Fallback: Batched AR (1 token per active slot)
+        for (uint32_t i = 0; i < B_streams; ++i) flush_slot_pending((uint32_t)slot_list[i]);
+        int32_t* ti = (int32_t*)sc_tok_ids.cpu_ptr;
+        int32_t* si = (int32_t*)sc_slot_ids.cpu_ptr;
+        uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
+        uint32_t buf_mask = 0u;
+        for (uint32_t i = 0; i < B_streams; ++i) {
+            uint32_t s = (uint32_t)slot_list[i];
+            ti[i] = slots_[s].last_tok; si[i] = (int32_t)s; pi[i] = slots_[s].pos;
+            if (slots_[s].gdn_buf) buf_mask |= (1u << s);
+        }
+        mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
+        enc_forward_40layers(B_streams, 1, 0, 0, false, buf_mask, buf_mask, false, false, true, 0, B_streams);
+        mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+        for (uint32_t i = 0; i < B_streams; ++i) {
+            uint32_t s = (uint32_t)slot_list[i];
+            slots_[s].pos += 1; slots_[s].mtp_primed = false;
+            int32_t nxt = sample_row(i, slots_[s].sp);
+            slots_[s].last_tok = nxt;
+            out_toks[i * 8] = nxt;
+            out_cnts[i] = 1;
+        }
+        return 0;
+    }
+
+    void debug_prefill_trace(const int32_t* toks, uint32_t n_toks) {
+        slot_reset(0);
+        int32_t* ti = (int32_t*)sc_tok_ids.cpu_ptr;
+        int32_t* si = (int32_t*)sc_slot_ids.cpu_ptr;
+        uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
+        for (uint32_t i = 0; i < n_toks; ++i) { ti[i] = toks[i]; si[i] = 0; pi[i] = i; }
+        mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
+        enc_forward_40layers(n_toks, n_toks, 0, 0, (n_toks > 1), 0u, 0u, false, false, true, n_toks - 1, 1);
+        mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+        const float* lg = (const float*)sc_logits.cpu_ptr;
+        std::vector<std::pair<float, int>> top;
+        for (int v = 0; v < (int)Qwen36Config::VOCAB_SIZE; ++v) {
+            if (top.size() < 5 || lg[v] > top.back().first) {
+                top.emplace_back(lg[v], v);
+                std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                if (top.size() > 5) top.pop_back();
+            }
+        }
+        printf("DEBUG top5: [");
+        for (size_t i = 0; i < top.size(); ++i)
+            printf("(%d, %.4f)%s", top[i].second, top[i].first, (i + 1 < top.size()) ? ", " : "");
+        printf("]\n");
+    }
+};
+
+} // namespace qwen36
