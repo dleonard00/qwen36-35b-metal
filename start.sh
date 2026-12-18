@@ -9,18 +9,30 @@ cd "$DIR"
 HOST="${HOST:-${QWEN36_HOST:-0.0.0.0}}"
 PORT="${PORT:-${QWEN36_PORT:-8115}}"
 MAX_CTX="${MAX_CTX:-${QWEN36_MAX_CTX:-32768}}"
+SLOTS="${SLOTS:-${QWEN36_SLOTS:-0}}"
 MODEL_NAME="${MODEL_NAME:-${QWEN36_MODEL_NAME:-qwen3.6-35b-a3b}}"
-MODEL_DIR="${MODEL_DIR:-${QWEN36_MODEL_DIR:-$HOME/models/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit}}"
+detect_dir() {
+  for p in "$@"; do
+    if [[ -n "$p" && -d "$p" ]]; then echo "$p"; return 0; fi
+  done
+  echo "$1"
+}
 
-DEFAULT_DRAFT_DIR="$HOME/models/incoai/Qwen3.6-35B-A3B-DFlash2"
+if [[ -n "${MODEL_DIR:-}" ]]; then
+  MODEL_DIR="$MODEL_DIR"
+elif [[ -n "${QWEN36_MODEL_DIR:-}" ]]; then
+  MODEL_DIR="$QWEN36_MODEL_DIR"
+else
+  MODEL_DIR="$(detect_dir     "$HOME/apps/ai/models/mlx-serve/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit"     "$HOME/apps/ai/models/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit"     "/Users/Shared/ai/models/mlx-serve/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit"     "$HOME/models/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit")"
+fi
+
 if [[ -n "${DRAFT_DIR:-}" ]]; then
   DFLASH_DIR="$DRAFT_DIR"
 elif [[ -n "${QWEN36_DFLASH_DIR:-}" ]]; then
   DFLASH_DIR="$QWEN36_DFLASH_DIR"
-elif [[ -d "$DEFAULT_DRAFT_DIR" ]]; then
-  DFLASH_DIR="$DEFAULT_DRAFT_DIR"
 else
-  DFLASH_DIR=""
+  DFLASH_DIR="$(detect_dir     "$HOME/apps/ai/models/incoai/Qwen3.6-35B-A3B-DFlash2"     "/Users/Shared/ai/models/incoai/Qwen3.6-35B-A3B-DFlash2"     "$HOME/models/incoai/Qwen3.6-35B-A3B-DFlash2")"
+  [[ -d "$DFLASH_DIR" ]] || DFLASH_DIR=""
 fi
 
 if [[ -n "${PYTHON_BIN:-}" ]]; then
@@ -50,6 +62,7 @@ Options:
   --model-dir PATH        Target model weights directory (default: $MODEL_DIR)
   --draft-dir PATH        DFlash2 drafter weights directory (alias: --dflash-dir)
   --max-ctx TOKENS        Maximum context length (default: $MAX_CTX)
+  --slots N               Concurrent continuous-batching slots (default: auto 32 Ultra / 4 Max)
   --model-name NAME       Served OpenAI/Anthropic model ID (default: $MODEL_NAME)
   -h, --help              Show this help message
 
@@ -71,6 +84,7 @@ while [[ $# -gt 0 ]]; do
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
     --draft-dir|--dflash-dir) DFLASH_DIR="$2"; shift 2 ;;
     --max-ctx) MAX_CTX="$2"; shift 2 ;;
+    --slots) SLOTS="$2"; shift 2 ;;
     --model-name) MODEL_NAME="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -102,9 +116,9 @@ export QWEN36_C4_MTP_K="${QWEN36_C4_MTP_K:-0}"
 export QWEN36_C4_VERIFY_B="${QWEN36_C4_VERIFY_B:-8}"
 
 ensure_built() {
-  if [[ ! -f "$DIR/build/libqwen36_metal.dylib" ]]; then
-    echo "Building libqwen36_metal.dylib..."
-    make -j8 build/libqwen36_metal.dylib
+  if [[ ! -x "$DIR/build/qwen36-http" ]]; then
+    echo "Building qwen36-http..."
+    make -j4 build/qwen36-http
   fi
 }
 
@@ -113,15 +127,17 @@ url_ready() { curl -sf -m 3 "${URL}/health" >/dev/null 2>&1; }
 cmd_start() {
   if url_ready; then echo "qwen36-35b-metal already running at ${URL}"; return 0; fi
   ensure_built
-  nohup "$PYTHON_BIN" "$DIR/server.py" \
+  nohup "$DIR/build/qwen36-http" \
     --host "$HOST" --port "$PORT" \
     --model-dir "$MODEL_DIR" \
     --dflash-dir "$DFLASH_DIR" \
     --max-ctx "$MAX_CTX" \
+    --slots "$SLOTS" \
     --model-name "$MODEL_NAME" \
+    --repo-dir "$DIR" \
     </dev/null >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
-  for _ in $(seq 1 120); do
+  for _ in $(seq 1 160); do
     if url_ready; then echo "qwen36-35b-metal ready at ${URL}"; return 0; fi
     sleep 0.25
   done
@@ -132,12 +148,14 @@ cmd_start() {
 
 cmd_run() {
   ensure_built
-  exec "$PYTHON_BIN" "$DIR/server.py" \
+  exec "$DIR/build/qwen36-http" \
     --host "$HOST" --port "$PORT" \
     --model-dir "$MODEL_DIR" \
     --dflash-dir "$DFLASH_DIR" \
     --max-ctx "$MAX_CTX" \
-    --model-name "$MODEL_NAME"
+    --slots "$SLOTS" \
+    --model-name "$MODEL_NAME" \
+    --repo-dir "$DIR"
 }
 
 cmd_stop() {

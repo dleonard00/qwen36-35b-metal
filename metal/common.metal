@@ -47,6 +47,14 @@ inline void unpack_u4_8_to_bf4(uint p32, float sc, float bi, threadgroup bfloat4
     dst[1] = bfloat4(float4(we.z, wo.z, we.w, wo.w));
 }
 
+// Fast FP16-ALU unpack of 8 unsigned 4-bit nibbles -> 2x bfloat4 (2x ALU throughput on Apple Silicon FP16 pipes, exact for 4-bit Q4 -> BF16!)
+inline void unpack_u4_8_to_bf4_h4(uint p32, half sc, half bi, threadgroup bfloat4* dst) {
+    half4 we = fma(half4(as_type<uchar4>(p32 & 0x0F0F0F0Fu)), sc, bi);
+    half4 wo = fma(half4(as_type<uchar4>((p32 >> 4) & 0x0F0F0F0Fu)), sc, bi);
+    dst[0] = bfloat4(half4(we.x, wo.x, we.y, wo.y));
+    dst[1] = bfloat4(half4(we.z, wo.z, we.w, wo.w));
+}
+
 // Fast zero-LUT half4 dot product of 8 unsigned 4-bit nibbles with 8 halfs (2x ALU throughput!)
 inline float u4_dot8_h4(uint p32, half4 x0, half4 x1) {
     half4 we = half4(as_type<uchar4>(p32 & 0x0F0F0F0Fu));

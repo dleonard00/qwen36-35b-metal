@@ -139,14 +139,23 @@ async def run_qual():
     ctrl0 = json.loads(CTRL0_PATH.read_text()) if CTRL0_PATH.exists() else {}
     ctrl0_c1 = ctrl0.get("c1_t0", {})
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(limits=httpx.Limits(max_connections=64, max_keepalive_connections=64)) as client:
         h = (await client.get(f"{BASE}/health")).json()
         m = (await client.get(f"{BASE}/v1/models")).json()
         model_ids = [x["id"] for x in m["data"]]
-        print(f"      /health={h['status']} | /v1/models={model_ids}", flush=True)
+        print(f"      /health={h['status']} slots={h.get('slots')} | /v1/models={model_ids}", flush=True)
 
-        # Warmup 1 short call
+        # Warmup 1 short call + /v1/completions check
         await stream_chat(client, [{"role": "user", "content": "What is 17 * 23? Reply with just the number."}], max_tokens=16, temperature=0.0)
+        cmpl_resp = await client.post(
+            f"{BASE}/v1/completions",
+            json={"model": "qwen3.6-35b-a3b", "prompt": "The capital of France is", "max_tokens": 12, "temperature": 0.0},
+            timeout=60.0,
+        )
+        cmpl_resp.raise_for_status()
+        cmpl_txt = cmpl_resp.json()["choices"][0]["text"]
+        cmpl_ok = "Paris" in cmpl_txt
+        print(f"      /v1/completions check: pass={cmpl_ok} text={cmpl_txt.strip()!r}", flush=True)
 
         # 2. c1 T=0.0 (exact 6 Control 0 prompts, 256 tokens)
         print("[2/8] c1 T=0.0 (exact 6 Control 0 prompts, 256 tok)...", flush=True)
@@ -177,19 +186,27 @@ async def run_qual():
         c1_t06_med = statistics.median([r["dec_toks_s"] for r in c1_t06.values()])
         print(f"      => MEDIAN c1 T=0.6: {c1_t06_med:.2f} tok/s", flush=True)
 
-        # 4. c4 Concurrent (4 simultaneous HTTP requests x 256 tok)
-        print("[4/8] c4 Concurrent (4 simultaneous HTTP streams x 256 tok)...", flush=True)
-        c4_prompts = PROMPTS[:4]
-        t_c4 = time.perf_counter()
-        c4_res = await asyncio.gather(*[
-            stream_chat(client, [{"role": "user", "content": p}], max_tokens=256, temperature=0.0, enable_thinking=False)
-            for _, p in c4_prompts
-        ])
-        c4_wall = time.perf_counter() - t_c4
-        c4_tot_toks = sum(r["completion_tokens"] for r in c4_res)
-        c4_agg_e2e = c4_tot_toks / c4_wall
-        c4_sum_dec = sum(r["dec_toks_s"] for r in c4_res)
-        print(f"      => c4 agg_e2e={c4_agg_e2e:.2f} tok/s | c4 sum_dec={c4_sum_dec:.2f} tok/s | toks={c4_tot_toks} wall={c4_wall:.2f}s", flush=True)
+        # 4. Concurrent Batched Decode: c4 (T=0 & T=0.6), c16 (T=0 & T=0.6), c32 (T=0)
+        async def run_conc(n_conc: int, temp: float, max_toks: int = 256):
+            batch_prompts = [PROMPTS[i % len(PROMPTS)][1] + ("" if i < len(PROMPTS) else f" (Variant #{i + 1})") for i in range(n_conc)]
+            t_c = time.perf_counter()
+            res = await asyncio.gather(*[
+                stream_chat(client, [{"role": "user", "content": p}], max_tokens=max_toks, temperature=temp, enable_thinking=False, seed=200 + i)
+                for i, p in enumerate(batch_prompts)
+            ])
+            wall = time.perf_counter() - t_c
+            tot_toks = sum(r["completion_tokens"] for r in res)
+            agg_e2e = tot_toks / wall
+            sum_dec = sum(r["dec_toks_s"] for r in res)
+            print(f"      => c{n_conc:<2d} T={temp:.1f}: agg_e2e={agg_e2e:7.2f} tok/s | sum_dec={sum_dec:7.2f} tok/s | toks={tot_toks} wall={wall:.2f}s", flush=True)
+            return round(agg_e2e, 2), round(sum_dec, 2), tot_toks, round(wall, 2)
+
+        print("[4/8] Concurrent Batching (c4 T=0/0.6, c16 T=0/0.6, c32 T=0, 256 tok/stream)...", flush=True)
+        c4_agg_e2e, c4_sum_dec, _, _ = await run_conc(4, 0.0)
+        c4_t06_agg_e2e, c4_t06_sum_dec, _, _ = await run_conc(4, 0.6)
+        c16_agg_e2e, c16_sum_dec, _, _ = await run_conc(16, 0.0)
+        c16_t06_agg_e2e, c16_t06_sum_dec, _, _ = await run_conc(16, 0.6)
+        c32_agg_e2e, c32_sum_dec, _, _ = await run_conc(32, 0.0)
 
         # 5. 4K Cold Prefill (~4,100 tokens) + Needle & 4K Warm Prefix Cache
         print("[5/8] 4K Cold Prefill (~4,100 tok) + Needle & 4K Warm Prefix Cache...", flush=True)
@@ -309,7 +326,9 @@ async def run_qual():
         "machine": host,
         "hardware": hw_str,
         "model": "ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit",
-        "drafter": f"incoai/Qwen3.6-35B-A3B-DFlash2 (Move 37 R2 De-interleaved Q4_0 + Batched Multi-Slot Ingest + B<=32 Dedup MoE + Simpson T>0, tau={os.environ.get('QWEN36_DFLASH_TAU','0.60')}, prune={os.environ.get('QWEN36_DF_PRUNE_V','100000')}, c4_bs={os.environ.get('QWEN36_C4_VERIFY_B','8')})",
+        "drafter": f"incoai/Qwen3.6-35B-A3B-DFlash2 (Move 37 R6: Native C++20 qwen36-http 32-slot + GQA32 BK=128 FA + BK=128 8-SG GEMM/MoE + GPU Top-K T>0 + Deferred split_pt, tau={os.environ.get('QWEN36_DFLASH_TAU','0.60')}, prune={os.environ.get('QWEN36_DF_PRUNE_V','100000')}, c4_bs={os.environ.get('QWEN36_C4_VERIFY_B','8')})",
+        "slots": h.get("slots"),
+        "completions_pass": cmpl_ok,
         "cold_start_s": round(cold_start_s, 3),
         "rss_gib": round(rss_final, 3),
         "swap_before_mb": round(swap_before, 1),
@@ -324,6 +343,14 @@ async def run_qual():
         "c1_t06_med": round(c1_t06_med, 2),
         "c4_agg_e2e": round(c4_agg_e2e, 2),
         "c4_sum_dec": round(c4_sum_dec, 2),
+        "c4_t06_agg_e2e": round(c4_t06_agg_e2e, 2),
+        "c4_t06_sum_dec": round(c4_t06_sum_dec, 2),
+        "c16_agg_e2e": round(c16_agg_e2e, 2),
+        "c16_sum_dec": round(c16_sum_dec, 2),
+        "c16_t06_agg_e2e": round(c16_t06_agg_e2e, 2),
+        "c16_t06_sum_dec": round(c16_t06_sum_dec, 2),
+        "c32_agg_e2e": round(c32_agg_e2e, 2),
+        "c32_sum_dec": round(c32_sum_dec, 2),
         "pf_4k_cold_toks_s": round(pf_4k_cold_tps, 1),
         "pf_4k_cold_ttft_s": round(r_4k_cold["ttft_s"], 3),
         "pf_4k_prompt_tokens": r_4k_cold["prompt_tokens"],
