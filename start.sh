@@ -62,7 +62,7 @@ Options:
   --model-dir PATH        Target model weights directory (default: $MODEL_DIR)
   --draft-dir PATH        DFlash2 drafter weights directory (alias: --dflash-dir)
   --max-ctx TOKENS        Maximum context length (default: $MAX_CTX)
-  --slots N               Concurrent continuous-batching slots (default: auto 32 Ultra / 4 Max)
+  --slots N               Concurrent continuous-batching slots (default: auto 32 on >=96 GiB / 4 otherwise)
   --model-name NAME       Served OpenAI/Anthropic model ID (default: $MODEL_NAME)
   -h, --help              Show this help message
 
@@ -111,6 +111,7 @@ export QWEN36_DF_PRUNE_V="${QWEN36_DF_PRUNE_V:-100000}"
 export QWEN36_DRAFT_V="${QWEN36_DRAFT_V:-65536}"
 export QWEN36_BAYES_PRUNE="${QWEN36_BAYES_PRUNE:-${DEFAULT_BP}}"
 export QWEN36_C4_BAYES="${QWEN36_C4_BAYES:-1}"
+export QWEN36_HETERO_BATCH="${QWEN36_HETERO_BATCH:-1}"
 export QWEN36_MAX_TREE_BR="${QWEN36_MAX_TREE_BR:-0}"
 export QWEN36_NGRAM="${QWEN36_NGRAM:-1}"
 export QWEN36_TOPK_MODE="${QWEN36_TOPK_MODE:-0}"
@@ -129,7 +130,7 @@ url_ready() { curl -sf -m 3 "${URL}/health" >/dev/null 2>&1; }
 cmd_start() {
   if url_ready; then echo "qwen36-35b-metal already running at ${URL}"; return 0; fi
   ensure_built
-  nohup "$DIR/build/qwen36-http" \
+  nohup caffeinate -dims "$DIR/build/qwen36-http" \
     --host "$HOST" --port "$PORT" \
     --model-dir "$MODEL_DIR" \
     --dflash-dir "$DFLASH_DIR" \
@@ -150,7 +151,7 @@ cmd_start() {
 
 cmd_run() {
   ensure_built
-  exec "$DIR/build/qwen36-http" \
+  exec caffeinate -dims "$DIR/build/qwen36-http" \
     --host "$HOST" --port "$PORT" \
     --model-dir "$MODEL_DIR" \
     --dflash-dir "$DFLASH_DIR" \

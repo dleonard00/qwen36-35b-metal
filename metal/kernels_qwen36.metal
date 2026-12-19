@@ -661,11 +661,11 @@ kernel void gemm_mlx4_nax_m128_bk128_db(
             uint g = (k0 + c_off) >> 6;
             float sc = (float)S[(uint64_t)r_glob * kg + g];
             float bi = (float)B_bias[(uint64_t)r_glob * kg + g];
-            uint4 q = *(device const uint4*)(W + (uint64_t)r_glob * kw + ((k0 + c_off) >> 3));
-            unpack_u4_8_to_bf4(q.x, sc, bi, dst + 0u);
-            unpack_u4_8_to_bf4(q.y, sc, bi, dst + 2u);
-            unpack_u4_8_to_bf4(q.z, sc, bi, dst + 4u);
-            unpack_u4_8_to_bf4(q.w, sc, bi, dst + 6u);
+            uint4 qv = *(device const uint4*)(W + (uint64_t)r_glob * kw + ((k0 + c_off) >> 3));
+            unpack_u4_8_to_bf4(qv.x, sc, bi, dst + 0u);
+            unpack_u4_8_to_bf4(qv.y, sc, bi, dst + 2u);
+            unpack_u4_8_to_bf4(qv.z, sc, bi, dst + 4u);
+            unpack_u4_8_to_bf4(qv.w, sc, bi, dst + 6u);
         } else {
             for (uint i = 0u; i < 8u; ++i) dst[i] = bfloat4(float4(0.0f));
         }
@@ -1240,9 +1240,17 @@ kernel void gdn_conv_silu_qk_norm(
 ) {
     uint ch = tgid.x * 128u + tid;
     if (ch >= p.conv_dim) return;
-    uint r_start = p.row_off + tgid.y * p.toks_per_slot;
-    uint r_end   = r_start + p.toks_per_slot;
-    uint slot = (p.toks_per_slot == p.B) ? p.slot : (uint)slot_ids[r_start];
+    uint r_start, t_len;
+    if (p.toks_per_slot == 0u) {
+        device const uint2* segs = (device const uint2*)(((uint64_t)p.row_map_hi << 32) | (uint64_t)p.row_map_lo);
+        uint2 seg = segs[tgid.y];
+        r_start = seg.x; t_len = seg.y;
+    } else {
+        r_start = p.row_off + tgid.y * p.toks_per_slot;
+        t_len   = p.toks_per_slot;
+    }
+    uint r_end = r_start + t_len;
+    uint slot = (p.toks_per_slot == p.B && p.toks_per_slot > 0u) ? p.slot : (uint)slot_ids[r_start];
     uint in_slot  = slot + (((p.in_buf_mask  >> slot) & 1u) ? p.max_slots : 0u);
     uint out_slot = slot + (((p.out_buf_mask >> slot) & 1u) ? p.max_slots : 0u);
 
@@ -1427,8 +1435,16 @@ kernel void gdn_recurrence_f32(
     uint dv = tgid.y * 4u + sg;
     if (hv >= 32u || dv >= 128u) return;
     uint hk = hv >> 1; // repeat_interleave(32 / 16 = 2)
-    uint r_start = p.row_off + tgid.z * p.toks_per_slot;
-    uint slot = (p.toks_per_slot == p.B) ? p.slot : (uint)slot_ids[r_start];
+    uint r_start, t_len;
+    if (p.toks_per_slot == 0u) {
+        device const uint2* segs = (device const uint2*)(((uint64_t)p.row_map_hi << 32) | (uint64_t)p.row_map_lo);
+        uint2 seg = segs[tgid.z];
+        r_start = seg.x; t_len = seg.y;
+    } else {
+        r_start = p.row_off + tgid.z * p.toks_per_slot;
+        t_len   = p.toks_per_slot;
+    }
+    uint slot = (p.toks_per_slot == p.B && p.toks_per_slot > 0u) ? p.slot : (uint)slot_ids[r_start];
     uint in_slot  = slot + (((p.in_buf_mask  >> slot) & 1u) ? p.max_slots : 0u);
     uint out_slot = slot + (((p.out_buf_mask >> slot) & 1u) ? p.max_slots : 0u);
 
@@ -1439,7 +1455,7 @@ kernel void gdn_recurrence_f32(
     bool has_fork = (p.b1_start > 0u && p.b1_start != 0xFFFFFFFFu);
     bool use_map  = (p.b1_start == 0xFFFFFFFFu);
 
-    for (uint ri = 0u; ri < p.toks_per_slot; ++ri) {
+    for (uint ri = 0u; ri < t_len; ++ri) {
         uint r = use_map
             ? (((ri < 4u) ? (p.row_map_lo >> (ri * 8u)) : (p.row_map_hi >> ((ri - 4u) * 8u))) & 0xFFu)
             : (r_start + ri);
@@ -1482,9 +1498,17 @@ kernel void gdn_recurrence_f32_4dv(
     uint dv0 = tgid.y * 16u + sg * 4u;
     if (hv >= 32u || dv0 >= 128u) return;
     uint hk = hv >> 1;
-    uint r_start = p.row_off + tgid.z * p.toks_per_slot;
-    uint r_end   = r_start + p.toks_per_slot;
-    uint slot = (p.toks_per_slot == p.B) ? p.slot : (uint)slot_ids[r_start];
+    uint r_start, t_len;
+    if (p.toks_per_slot == 0u) {
+        device const uint2* segs = (device const uint2*)(((uint64_t)p.row_map_hi << 32) | (uint64_t)p.row_map_lo);
+        uint2 seg = segs[tgid.z];
+        r_start = seg.x; t_len = seg.y;
+    } else {
+        r_start = p.row_off + tgid.z * p.toks_per_slot;
+        t_len   = p.toks_per_slot;
+    }
+    uint r_end = r_start + t_len;
+    uint slot = (p.toks_per_slot == p.B && p.toks_per_slot > 0u) ? p.slot : (uint)slot_ids[r_start];
     uint in_slot  = slot + (((p.in_buf_mask  >> slot) & 1u) ? p.max_slots : 0u);
     uint out_slot = slot + (((p.out_buf_mask >> slot) & 1u) ? p.max_slots : 0u);
 
@@ -1709,8 +1733,9 @@ kernel void fa_gqa_decode_sdpa_gate(
     uint kv_end = pos_ids[b] + 1u;
 
     device const bfloat4* qp = (device const bfloat4*)(q_in + ((uint64_t)b * p.q_heads + h) * 256u);
-    float4 q0 = float4(qp[lane * 2u + 0u]) * p.scale;
-    float4 q1 = float4(qp[lane * 2u + 1u]) * p.scale;
+    float sc_log2 = p.scale * 1.4426950408889634f;
+    float4 q0 = float4(qp[lane * 2u + 0u]) * sc_log2;
+    float4 q1 = float4(qp[lane * 2u + 1u]) * sc_log2;
 
     device const bfloat* kb = k_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
     device const bfloat* vb = v_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
@@ -1722,12 +1747,12 @@ kernel void fa_gqa_decode_sdpa_gate(
         device const bfloat4* kp = (device const bfloat4*)(kb + (uint64_t)pos * 256u);
         float score = simd_sum(dot(q0, float4(kp[lane * 2u + 0u])) + dot(q1, float4(kp[lane * 2u + 1u])));
         float mn = max(m, score);
-        float alpha = (m == -INFINITY) ? 0.0f : exp(m - mn);
-        float beta = exp(score - mn);
-        l = l * alpha + beta; m = mn;
+        float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - mn);
+        float beta = metal::fast::exp2(score - mn);
+        l = fma(l, alpha, beta); m = mn;
         device const bfloat4* vp = (device const bfloat4*)(vb + (uint64_t)pos * 256u);
-        o0 = o0 * alpha + float4(vp[lane * 2u + 0u]) * beta;
-        o1 = o1 * alpha + float4(vp[lane * 2u + 1u]) * beta;
+        o0 = fma(float4(beta), float4(vp[lane * 2u + 0u]), o0 * alpha);
+        o1 = fma(float4(beta), float4(vp[lane * 2u + 1u]), o1 * alpha);
     }
     if (p.tree_base_pos > 0u && sg < p.B) {
         uint tmask = ((b < 4u) ? (p.tree_mask_lo >> (b * 8u)) : (p.tree_mask_hi >> ((b - 4u) * 8u))) & 0xFFu;
@@ -1736,12 +1761,12 @@ kernel void fa_gqa_decode_sdpa_gate(
             device const bfloat4* kp = (device const bfloat4*)(kb + (uint64_t)pos * 256u);
             float score = simd_sum(dot(q0, float4(kp[lane * 2u + 0u])) + dot(q1, float4(kp[lane * 2u + 1u])));
             float mn = max(m, score);
-            float alpha = (m == -INFINITY) ? 0.0f : exp(m - mn);
-            float beta = exp(score - mn);
-            l = l * alpha + beta; m = mn;
+            float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - mn);
+            float beta = metal::fast::exp2(score - mn);
+            l = fma(l, alpha, beta); m = mn;
             device const bfloat4* vp = (device const bfloat4*)(vb + (uint64_t)pos * 256u);
-            o0 = o0 * alpha + float4(vp[lane * 2u + 0u]) * beta;
-            o1 = o1 * alpha + float4(vp[lane * 2u + 1u]) * beta;
+            o0 = fma(float4(beta), float4(vp[lane * 2u + 0u]), o0 * alpha);
+            o1 = fma(float4(beta), float4(vp[lane * 2u + 1u]), o1 * alpha);
         }
     }
     threadgroup float tg_m[8], tg_l[8];
@@ -1756,10 +1781,10 @@ kernel void fa_gqa_decode_sdpa_gate(
         float4 go0 = float4(0.0f), go1 = float4(0.0f);
         for (uint s = 0u; s < 8u; ++s) {
             if (tg_m[s] > -INFINITY) {
-                float w = exp(tg_m[s] - gm);
-                gl += tg_l[s] * w;
-                go0 += tg_o0[s][lane] * w;
-                go1 += tg_o1[s][lane] * w;
+                float w = metal::fast::exp2(tg_m[s] - gm);
+                gl = fma(tg_l[s], w, gl);
+                go0 = fma(tg_o0[s][lane], float4(w), go0);
+                go1 = fma(tg_o1[s][lane], float4(w), go1);
             }
         }
         float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
@@ -3609,14 +3634,15 @@ inline void moe_pf_up_bn64_1acc_8sg_impl(
 
     uint buf = 0u;
     for (uint k0 = 0u; k0 < 2048u; k0 += 128u) {
-        uint g = (k0 + c_off) >> 6;
-        float sc = (float)Sp[r_glob * 32u + g], bi = (float)Bp[r_glob * 32u + g];
-        uint4 q = *(device const uint4*)(Wp + r_glob * 256u + ((k0 + c_off) >> 3));
         threadgroup bfloat4* dst = (threadgroup bfloat4*)(smW_pair + buf * 8192u + r_loc * 128u + c_off);
-        unpack_u4_8_to_bf4(q.x, sc, bi, dst + 0u);
-        unpack_u4_8_to_bf4(q.y, sc, bi, dst + 2u);
-        unpack_u4_8_to_bf4(q.z, sc, bi, dst + 4u);
-        unpack_u4_8_to_bf4(q.w, sc, bi, dst + 6u);
+        uint g = (k0 + c_off) >> 6;
+        float sc = (float)Sp[r_glob * 32u + g];
+        float bi = (float)Bp[r_glob * 32u + g];
+        uint4 qv = *(device const uint4*)(Wp + r_glob * 256u + ((k0 + c_off) >> 3));
+        unpack_u4_8_to_bf4(qv.x, sc, bi, dst + 0u);
+        unpack_u4_8_to_bf4(qv.y, sc, bi, dst + 2u);
+        unpack_u4_8_to_bf4(qv.z, sc, bi, dst + 4u);
+        unpack_u4_8_to_bf4(qv.w, sc, bi, dst + 6u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto mA = tA.slice((int32_t)k0, 0);
         if (buf == 0u) op.run(mA, tSmW0, cC);
@@ -3803,15 +3829,15 @@ inline void moe_pf_dn_bm128_8sg_seq_impl(
 
     uint buf = 0u;
     for (uint k0 = 0u; k0 < 512u; k0 += 128u) {
+        threadgroup bfloat4* dst = (threadgroup bfloat4*)(smW_pair + buf * 8192u + r_loc * 128u + c_off);
         uint g = (k0 + c_off) >> 6;
         float sc = (float)Sd[r_glob * 8u + g];
         float bi = (float)Bd[r_glob * 8u + g];
-        uint4 q = *(device const uint4*)(Wd + r_glob * 64u + ((k0 + c_off) >> 3));
-        threadgroup bfloat4* dst = (threadgroup bfloat4*)(smW_pair + buf * 8192u + r_loc * 128u + c_off);
-        unpack_u4_8_to_bf4(q.x, sc, bi, dst + 0u);
-        unpack_u4_8_to_bf4(q.y, sc, bi, dst + 2u);
-        unpack_u4_8_to_bf4(q.z, sc, bi, dst + 4u);
-        unpack_u4_8_to_bf4(q.w, sc, bi, dst + 6u);
+        uint4 qv = *(device const uint4*)(Wd + r_glob * 64u + ((k0 + c_off) >> 3));
+        unpack_u4_8_to_bf4(qv.x, sc, bi, dst + 0u);
+        unpack_u4_8_to_bf4(qv.y, sc, bi, dst + 2u);
+        unpack_u4_8_to_bf4(qv.z, sc, bi, dst + 4u);
+        unpack_u4_8_to_bf4(qv.w, sc, bi, dst + 6u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto mA = tA.slice((int32_t)k0, 0);
         if (buf == 0u) op.run(mA, tSmW0, cD);
@@ -5361,6 +5387,13 @@ kernel void draft_lm_nax_m32(
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) { threadgroup bfloat smW[4096]; draft_lm_nax_impl<32>(A, W, S, B_bias, C, p, smW, tgid, tid); }
 
+kernel void draft_lm_nax_m64(
+    device bfloat* A [[buffer(0)]], device const uint32_t* W [[buffer(1)]],
+    device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
+    device float* C [[buffer(4)]], constant PrunedLmNaxParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; draft_lm_nax_impl<64>(A, W, S, B_bias, C, p, smW, tgid, tid); }
+
 
 struct DraftArgmaxBatchParams {
     uint32_t B, V_head, V_tail, V_tail_off, blocks, stride_a, off_a;
@@ -5648,6 +5681,12 @@ kernel void gemm_q4_nax_m32(
     device const bfloat* aux [[buffer(3)]], device void* C [[buffer(4)]], constant Q4GemvParams& p [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) { threadgroup bfloat smW[4096]; gemm_q4_nax_impl<32>(A, W, S, aux, C, p, smW, tgid, tid); }
+
+kernel void gemm_q4_nax_m64(
+    device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]], device const half* S [[buffer(2)]],
+    device const bfloat* aux [[buffer(3)]], device void* C [[buffer(4)]], constant Q4GemvParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_q4_nax_impl<64>(A, W, S, aux, C, p, smW, tgid, tid); }
 
 // Move 37 R3: 8 KB Split-K Q4_0 NAX (o_proj [2048,4096], down_proj [2048,6144], fc_w [2048,16384])!
 template <int BM>
