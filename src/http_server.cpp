@@ -262,7 +262,7 @@ public:
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[8] = {};
+    int32_t toks[32] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -318,6 +318,7 @@ public:
     std::mutex pend_mu;
     std::condition_variable pend_cv;
     std::deque<std::shared_ptr<GenRequest>> pending;
+    std::atomic<uint32_t> inflight_tok{0};
     std::atomic<bool> stop_flag{false};
 
     std::map<uint32_t, ActiveSlot> active;
@@ -340,6 +341,22 @@ public:
         pend_cv.notify_all();
         if (worker_thread.joinable()) worker_thread.join();
     }
+
+    struct TokGuard {
+        NativeEngineWorker* w;
+        bool active = true;
+        explicit TokGuard(NativeEngineWorker* wk) : w(wk) { w->inflight_tok.fetch_add(1, std::memory_order_acq_rel); }
+        void done() {
+            if (active) {
+                active = false;
+                if (w->inflight_tok.fetch_sub(1, std::memory_order_acq_rel) == 1u) {
+                    std::lock_guard<std::mutex> lk(w->pend_mu);
+                    w->pend_cv.notify_one();
+                }
+            }
+        }
+        ~TokGuard() { done(); }
+    };
 
     void submit(const std::shared_ptr<GenRequest>& req) {
         {
@@ -409,67 +426,153 @@ public:
         free_slots.push_back(sid);
     }
 
+    void finish_admitted_slot(uint32_t sid, const std::shared_ptr<GenRequest>& req,
+                              uint32_t plen, uint32_t cached, int rc, int32_t first_tok) {
+        ActiveSlot sl;
+        sl.slot_id = sid;
+        sl.req = req;
+        sl.prompt_tokens = plen;
+        sl.cached_tokens = cached;
+        sl.gen_tokens = 0;
+
+        if (rc != 0 || first_tok < 0) {
+            StreamEvent done;
+            done.type = StreamEvent::DONE;
+            done.prompt_tokens = plen;
+            done.cached_tokens = cached;
+            req->push_event(done);
+            eng->slot_release(sid);
+            free_slots.push_back(sid);
+            return;
+        }
+        bool done_now = handle_tokens(sl, &first_tok, 1);
+        if (plen >= 128u) {
+            eng->slot_save_prefix(sid);
+        }
+        sync_stats();
+        if (done_now) {
+            eng->slot_release(sid);
+            free_slots.push_back(sid);
+        } else {
+            active[sid] = std::move(sl);
+        }
+    }
+
     void admit_pending() {
-        bool burst_start = active.empty();
         while (!free_slots.empty()) {
-            std::shared_ptr<GenRequest> req;
+            std::vector<std::shared_ptr<GenRequest>> drained;
             {
                 std::unique_lock<std::mutex> lk(pend_mu);
                 if (active.empty()) {
                     pend_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
                         return !pending.empty() || stop_flag.load();
                     });
-                } else if (pending.empty() && burst_start && active.size() >= 2) {
-                    pend_cv.wait_for(lk, std::chrono::milliseconds(3), [&]() {
-                        return !pending.empty() || stop_flag.load();
-                    });
                 }
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
-                req = pending.front();
-                pending.pop_front();
+                // Zero-penalty c1 / full-burst c4..c32 coalescing:
+                // Only wait (up to 4 ms) if OTHER HTTP threads are actively tokenizing right now!
+                if (inflight_tok.load(std::memory_order_acquire) > 0u && pending.size() < free_slots.size()) {
+                    pend_cv.wait_for(lk, std::chrono::milliseconds(4), [&]() {
+                        return (inflight_tok.load(std::memory_order_acquire) == 0u) ||
+                               (pending.size() >= free_slots.size()) || stop_flag.load();
+                    });
+                }
+                size_t take = std::min(pending.size(), free_slots.size());
+                drained.reserve(take);
+                for (size_t i = 0; i < take; ++i) {
+                    auto r = pending.front();
+                    pending.pop_front();
+                    if (!r->cancelled.load(std::memory_order_relaxed)) drained.push_back(std::move(r));
+                }
             }
-            if (req->cancelled.load(std::memory_order_relaxed)) continue;
-            uint32_t sid = free_slots.front();
-            free_slots.erase(free_slots.begin());
+            if (drained.empty()) continue;
 
-            uint32_t cached = 0;
-            double pf_ms = 0.0;
-            int32_t first_tok = -1;
-            uint32_t plen = (uint32_t)req->prompt_ids.size();
-            int rc = eng->slot_prefill(
-                sid, req->prompt_ids.data(), plen,
-                req->temperature, req->top_k, req->top_p, req->seed,
-                &cached, &pf_ms, &first_tok);
-
-            ActiveSlot sl;
-            sl.slot_id = sid;
-            sl.req = req;
-            sl.prompt_tokens = plen;
-            sl.cached_tokens = cached;
-            sl.gen_tokens = 0;
-
-            if (rc != 0 || first_tok < 0) {
-                StreamEvent done;
-                done.type = StreamEvent::DONE;
-                done.prompt_tokens = plen;
-                done.cached_tokens = cached;
-                req->push_event(done);
-                eng->slot_release(sid);
-                free_slots.push_back(sid);
-                continue;
-            }
-            // Emit first token to SSE stream BEFORE prefix snapshot save (zero TTFT stall)!
-            bool done_now = handle_tokens(sl, &first_tok, 1);
-            if (plen >= 128u) {
-                eng->slot_save_prefix(sid);
-            }
-            sync_stats();
-            if (done_now) {
-                eng->slot_release(sid);
-                free_slots.push_back(sid);
+            // Partition into multi-slot batched short fresh prompts vs solo prefill (prefix hit / long / single)
+            std::vector<std::shared_ptr<GenRequest>> batch_reqs;
+            std::vector<std::shared_ptr<GenRequest>> solo_reqs;
+            uint32_t batch_rows = 0u;
+            bool allow_batch = (eng->c4_mtp_k_ == 0u);
+            if (allow_batch && drained.size() >= 2u) {
+                for (auto& r : drained) {
+                    uint32_t plen = (uint32_t)r->prompt_ids.size();
+                    if (plen >= 1u && plen <= Qwen36Engine::DF_PF_WIN &&
+                        batch_rows + plen <= Qwen36Engine::DF_CAP_CAP &&
+                        !eng->has_prefix_hit(r->prompt_ids.data(), plen)) {
+                        batch_rows += plen;
+                        batch_reqs.push_back(std::move(r));
+                    } else {
+                        solo_reqs.push_back(std::move(r));
+                    }
+                }
+                if (batch_reqs.size() == 1u) {
+                    solo_reqs.insert(solo_reqs.begin(), std::move(batch_reqs[0]));
+                    batch_reqs.clear();
+                }
             } else {
-                active[sid] = std::move(sl);
+                solo_reqs = std::move(drained);
+            }
+
+            if (batch_reqs.size() >= 2u) {
+                uint32_t n = (uint32_t)batch_reqs.size();
+                uint32_t sids[Qwen36Engine::MAX_SLOTS_CAP];
+                const int32_t* tptrs[Qwen36Engine::MAX_SLOTS_CAP];
+                uint32_t lens[Qwen36Engine::MAX_SLOTS_CAP];
+                float temps[Qwen36Engine::MAX_SLOTS_CAP];
+                int32_t top_ks[Qwen36Engine::MAX_SLOTS_CAP];
+                float top_ps[Qwen36Engine::MAX_SLOTS_CAP];
+                uint64_t seeds[Qwen36Engine::MAX_SLOTS_CAP];
+                int32_t ftoks[Qwen36Engine::MAX_SLOTS_CAP];
+                for (uint32_t k = 0; k < n; ++k) {
+                    sids[k] = free_slots.front();
+                    free_slots.erase(free_slots.begin());
+                    tptrs[k]  = batch_reqs[k]->prompt_ids.data();
+                    lens[k]   = (uint32_t)batch_reqs[k]->prompt_ids.size();
+                    temps[k]  = batch_reqs[k]->temperature;
+                    top_ks[k] = batch_reqs[k]->top_k;
+                    top_ps[k] = batch_reqs[k]->top_p;
+                    seeds[k]  = batch_reqs[k]->seed;
+                    ftoks[k]  = -1;
+                }
+                double pf_ms = 0.0;
+                int rc = eng->slot_prefill_batch(sids, tptrs, lens, n, temps, top_ks, top_ps, seeds, ftoks, &pf_ms);
+                // Emit ALL first tokens to SSE immediately before any prefix snapshot saves!
+                for (uint32_t k = 0; k < n; ++k) {
+                    ActiveSlot sl;
+                    sl.slot_id = sids[k];
+                    sl.req = batch_reqs[k];
+                    sl.prompt_tokens = lens[k];
+                    sl.cached_tokens = 0u;
+                    sl.gen_tokens = 0u;
+                    if (rc != 0 || ftoks[k] < 0) {
+                        StreamEvent done;
+                        done.type = StreamEvent::DONE;
+                        done.prompt_tokens = lens[k];
+                        batch_reqs[k]->push_event(done);
+                        eng->slot_release(sids[k]);
+                        free_slots.push_back(sids[k]);
+                    } else if (handle_tokens(sl, &ftoks[k], 1)) {
+                        eng->slot_release(sids[k]);
+                        free_slots.push_back(sids[k]);
+                    } else {
+                        active[sids[k]] = std::move(sl);
+                    }
+                }
+                sync_stats();
+            }
+
+            for (auto& req : solo_reqs) {
+                uint32_t sid = free_slots.front();
+                free_slots.erase(free_slots.begin());
+                uint32_t cached = 0;
+                double pf_ms = 0.0;
+                int32_t first_tok = -1;
+                uint32_t plen = (uint32_t)req->prompt_ids.size();
+                int rc = eng->slot_prefill(
+                    sid, req->prompt_ids.data(), plen,
+                    req->temperature, req->top_k, req->top_p, req->seed,
+                    &cached, &pf_ms, &first_tok);
+                finish_admitted_slot(sid, req, plen, cached, rc, first_tok);
             }
         }
     }
@@ -507,9 +610,9 @@ public:
                 uint32_t sid = it->first;
                 ActiveSlot& sl = it->second;
                 int rem = sl.req->max_tokens - (int)sl.gen_tokens;
-                int32_t out_buf[8];
+                int32_t out_buf[32];
                 int32_t n_em = 0;
-                int rc = eng->step_c1(sid, rem, out_buf, &n_em);
+                int rc = eng->step_c1(sid, rem, out_buf, &n_em, 32);
                 sync_stats();
                 if (rc != 0 || n_em <= 0 || handle_tokens(sl, out_buf, n_em)) {
                     release_slot_id(sid);
@@ -751,6 +854,7 @@ static std::string make_models_json(ServerCtx* sc) {
 }
 
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
+    NativeEngineWorker::TokGuard tguard(sc->worker);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
@@ -766,6 +870,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     greq->in_thinking = pp.in_thinking;
     greq->stop_strings = std::move(pp.stop_strings);
     sc->worker->submit(greq);
+    tguard.done();
 
     std::string req_id = gen_hex_id("chatcmpl-", 20);
     long long created = (long long)time(nullptr);
@@ -938,6 +1043,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
 }
 
 static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& req) {
+    NativeEngineWorker::TokGuard tguard(sc->worker);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "completions");
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
@@ -953,6 +1059,7 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     greq->in_thinking = false;
     greq->stop_strings = std::move(pp.stop_strings);
     sc->worker->submit(greq);
+    tguard.done();
 
     std::string req_id = gen_hex_id("cmpl-", 20);
     long long created = (long long)time(nullptr);
@@ -1062,6 +1169,7 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
 }
 
 static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req) {
+    NativeEngineWorker::TokGuard tguard(sc->worker);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
@@ -1077,6 +1185,7 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     greq->in_thinking = pp.in_thinking;
     greq->stop_strings = std::move(pp.stop_strings);
     sc->worker->submit(greq);
+    tguard.done();
 
     std::string msg_id = gen_hex_id("msg_", 20);
     std::string esc_model = json_escape(pp.req_model.empty() ? sc->model_name : pp.req_model);
@@ -1321,23 +1430,29 @@ int main(int argc, char** argv) {
 
     auto t0 = std::chrono::steady_clock::now();
 
+    // Move 37 R7: Parallel Cold Start — load BPE detok & Python tokenizer helper concurrently with Metal engine!
     BpeDetokenizer detok;
-    if (!detok.load(model_dir + "/tokenizer.json")) {
-        fprintf(stderr, "[qwen36-http] FATAL: failed to load tokenizer.json from %s\n", model_dir.c_str());
-        return 1;
-    }
-
     TokenizerClient tok_client;
     std::string py_bin = repo_dir + "/.venv/bin/python";
     if (access(py_bin.c_str(), X_OK) != 0) py_bin = "/usr/bin/python3";
     std::string helper_py = repo_dir + "/tokenizer_helper.py";
-    if (!tok_client.start(py_bin, helper_py, model_dir)) {
+    bool detok_ok = false, tok_ok = false;
+    std::thread t_detok([&]() { detok_ok = detok.load(model_dir + "/tokenizer.json"); });
+    std::thread t_tok([&]() { tok_ok = tok_client.start(py_bin, helper_py, model_dir); });
+
+    Qwen36Engine eng;
+    bool eng_ok = eng.init(model_dir, shader_path, dflash_dir, max_ctx, slots);
+    t_detok.join();
+    t_tok.join();
+    if (!detok_ok) {
+        fprintf(stderr, "[qwen36-http] FATAL: failed to load tokenizer.json from %s\n", model_dir.c_str());
+        return 1;
+    }
+    if (!tok_ok) {
         fprintf(stderr, "[qwen36-http] FATAL: failed to start tokenizer_helper.py\n");
         return 1;
     }
-
-    Qwen36Engine eng;
-    if (!eng.init(model_dir, shader_path, dflash_dir, max_ctx, slots)) {
+    if (!eng_ok) {
         fprintf(stderr, "[qwen36-http] FATAL: engine init failed\n");
         return 1;
     }

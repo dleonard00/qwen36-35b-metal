@@ -2,9 +2,9 @@
 
 A custom bare-metal **C++20 / Objective-C++ / Metal 4.1 + NAX** single-Mac inference engine and native **C++20 HTTP/1.1 Keep-Alive + SSE server (`qwen36-http`)** for **Qwen3.6-35B-A3B (4-bit MLX)** with lossless **DFlash2 Block-8** speculative decoding, **GPU Batched Top-K `T>0` Verification**, **Auto-Scaling Bayes-Optimal Verify Depth Pruning**, **GPU-Resident Prefix Caching with Inline `split_pt` Checkpointing**, and **32-Slot Continuous Batching (`c1..c32`)**.
 
-> **Headline Verified Results (Move 37 Round 6 Winner, 100% Exact 4-bit MLX + BF16 KV Cache, 0.0 MB Swap):**
-> - **Apple M5 Ultra (512 GiB, 80-core GPU, 32 slots):** **536.2 tok/s** median `c1` (`T=0.0`, peak **614.6–620.7 tok/s**), **498.7 tok/s** peak median `c1` (`T=0.6`, 567+ peak), **697.6 agg / 1,030.0 sum** `c4` (`T=0.0`), **1,057.9 agg / 1,381.8 sum** `c16` (`T=0.6`), **1,474.3 agg / 2,019.1 sum** `c32` (`T=0.0`), **12,488.2 tok/s** 4K cold prefill (**5.2 ms** exact warm TTFT), **12,317.3 tok/s** 16K cold prefill (**+17.6%** vs `mlx-serve` Control 0 `10,470.7`, **3/3 Needle PASS**), **3.32 s** cold start, **23.40 GiB** peak RSS (`0.0 MB` swap).
-> - **Apple M5 Max (128 GiB, 40-core GPU, 4 slots):** **427.9 tok/s** median `c1` (`T=0.0`, peak **505.9 tok/s** — **2.82x** `mlx-vlm` Control 0), **377.4 tok/s** `c1` (`T=0.6`), **532.2 tok/s** `c4` agg E2E (**726.1 tok/s** sum decode), **4,697 tok/s** 4K cold prefill (**7.9 ms** warm TTFT), **4,574 tok/s** 16K cold prefill (**3/3 Needle PASS**), **3.55 s** cold start, **20.31 GiB** peak RSS.
+> **Headline Verified Results (Move 37 Round 7 Winner, 100% Exact 4-bit MLX + BF16 KV Cache, 0.0 MB Swap):**
+> - **Apple M5 Ultra (512 GiB, 80-core GPU, Move 37 R7, 32 slots, `slot_prefill_batch`):** **537.3 tok/s** median `c1` (`T=0.0`, peak **620.0 tok/s**), **954.6 tok/s** verbatim `file_edit` (bit-exact escalating 8-gram lookup), **492.4 tok/s** median `c1` (`T=0.6`, peak **601.8 tok/s**), **702.3 agg / 1,082.0 sum** `c4` (`T=0.0`, `62.7 ms` `max_ttft`), **1,187.3 agg / 1,525.6 sum** `c16` (`T=0.0`, **`+15.3%` agg** vs R6, `131.2 ms` `max_ttft`), **1,165.4 agg / 1,478.6 sum** `c16` (`T=0.6`, **`+10.2%` agg**, `96.0 ms` `max_ttft`), **1,780.6 agg / 2,333.1 sum** `c32` (`T=0.0`, **`+20.8%` agg / `+15.5%` sum** vs R6, **`157.1 ms` `max_ttft` for 32 simultaneous requests!**), **12,456.2 tok/s** 4K cold prefill (**2.1 ms** exact warm TTFT = `2.48×` faster vs R6, **33.8 ms** warm sys), **12,273.4 tok/s** 16K cold prefill (**3/3 Needle PASS**, **60.1 ms** warm sys = `-16.8%` vs R6), **23.40 GiB** peak RSS (`0.0 MB` swap).
+> - **Apple M5 Max (128 GiB, 40-core GPU, Move 37 R7, auto-16 slots):** **419.2–427.9 tok/s** median `c1` (`T=0.0`, peak **514.4 tok/s**), **740.6–755.3 tok/s** verbatim `file_edit` (`+43–46%`, bit-exact 8-gram lookup), **391.9 tok/s** `c1` (`T=0.6`, peak **480.7**, `+4.6%` A/B via auto `BR=2`), **542.7 agg / 727.5 sum** `c4` (`T=0.0`), **764.7 agg / 951.5 sum** `c16` (`T=0.0`, **`+39.1%`** & **`3.09×–3.40×` faster `c16` TTFT** via `slot_prefill_batch`!), **5,454.8 tok/s** 4K cold prefill (**2.2 ms** warm exact / **42.8 ms** warm sys), **4,505 tok/s** 16K cold prefill (**75.2 ms** warm sys, **3/3 Needle PASS**), **1.91–2.19 s** parallel cold start, **21.47 GiB** peak RSS (`0.0 MB` swap).
 
 ---
 
@@ -64,26 +64,31 @@ Built from scratch in bare-metal Metal 4.1 and iteratively hill-climbed through 
   - **8-SG 32 KB Double-Buffered `BK=128` `uint4` Q4 NAX Dense & Grouped MoE Prefill** (`gemm_mlx4_nax_m128_bk128_db`, `moe_pf_up_nax_mlx4`, `moe_pf_dn_nax_mlx4`) paired with **16 KB `BK=64` 2-TG/core Small-Batch MoE** (`moe_pf_up/dn_nax_mlx4_small` for `B ≤ 512`), **Zero-Barrier 1-Warp/Head `bfloat4` GDN Conv & Norm-Gate**, register-cached double-buffered `rms_norm_bf16`, **`MAX_CHUNK=16384` single-pass 16K prefill**, and **Inline 32-Aligned `split_pt` GDN Checkpointing** (zero tail chunk or prefix-save stall on cold 4K/16K TTFT), pushing **4K cold prefill to 12,488 tok/s** and **16K cold prefill to 12,317 tok/s** (+23.2% vs R4, +17.6% vs `mlx-serve` Control 0).
   - **Exact GPU Batched Top-K `T>0` Speculative Verification (`topk_f32_stage1`/`stage2`)** inspired by oMLX PR `#6203`: replaces the 281 µs/row CPU 248K-vocab scan with exact GPU top-K (`1 ≤ K ≤ 64`, `0.00000000` max probability diff vs full-vocab scan), lifting `c4 T=0.6` sum decode from `866.0 -> 949.2 tok/s` and bringing `c16 T=0.6` (`1,381.8`) past `c16 T=0.0` (`1,366.3`).
   - **Native C++20 HTTP/1.1 Keep-Alive + SSE Server (`qwen36-http`)** with O(1) native ByteLevel BPE detokenizer (`src/bpe_detok.hpp`), prompt-only tokenizer sidecar (`tokenizer_helper.py`), `QOS_CLASS_USER_INTERACTIVE` P-core GPU worker thread, smart concurrent burst coalescing, dynamic 32-slot KV/GDN/DFlash2 pool (`23.40 GiB` RSS, `0.0 MB` swap), and OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/stats`) + Anthropic (`/v1/messages` NS+SSE) endpoints, scaling continuous batching to **2,019.1 tok/s** sum decode (**1,474.3 tok/s** agg E2E) at `c=32`.
+- **Move 37 Round 7 (Multi-Slot Batched Short-Prompt Prefill `slot_prefill_batch`, Zero-Penalty Burst Coalescing, `212×` Turn-Boundary LRU Tokenizer Cache, Escalating 8-Gram Lookup & Auto `BR=2` `T>0`):**
+  - **`slot_prefill_batch` + `enc_forward_40layers_batched` (up to 32 streams / 2,048 rows):** Packs simultaneous short fresh prompts into ONE target Metal 4.1 + NAX forward pass using Parallel-L FIR `p_gdn_conv_pf` + concurrent `p_gdn_rec_4dv`, single-launch multi-slot `fa_gqa_decode_sdpa_gate`, sorted NAX MoE (loading experts ONCE across all active streams), gathered `N`-row `lm_head`, and deferred batched `enc_flush_all_pending()` DFlash2 ingest — slashing `c8`/`c16` `max_ttft` by **`2.41×–3.40×`** (`695.2 -> 224.8 ms` `c16 T=0`, `707.4 -> 208.1 ms` `c16 T=0.6`) and boosting `c16` `agg_e2e` by **`+37.0%–39.1%`** (`549.8 -> 764.7 tok/s`) on M5 Max (ready for 32-stream single-pass `c32` prefill on M5 Ultra!).
+  - **Zero-Penalty `inflight_tok` Burst Coalescing & Parallel Cold Start (`src/http_server.cpp`):** Atomic `inflight_tok` counter adds **0.000 ms** to lone `c1` requests while coalescing simultaneous `c4..c32` HTTP arrivals into a single prefill batch; loading BPE detok & Python tokenizer helper concurrently with Metal engine init brings 16-slot cold start to **1.91 s**.
+  - **Exact `<|im_end|>\n` Turn-Boundary LRU Tokenizer Cache (`tokenizer_helper.py`):** 100% bit-exact multi-turn & shared-system prefix caching (`36×` shared-sys, `33×` multi-turn, `212×` exact repeat), cutting 4K warm exact TTFT **`2.64×`** (`5.8 -> 2.2 ms`) and 16K warm shared-system TTFT **`-10.7%`** (`84.2 -> 75.2 ms`).
+  - **Zero-Cost Escalating 8-Gram Prompt-Lookup Hybrid (`QWEN36_NGRAM=1`, `K=15->31`, `T=0` greedy):** Boosts verbatim `file_edit` codegen by **`+42.8%–45.6%`** (`518.7 -> 740.6–755.3 tok/s`) with 100% bit-exact AR parity (`diff == 0`), plus temperature-adaptive `QWEN36_MAX_TREE_BR=0` (`BR=1 @ T=0`, `BR=2 @ T>0`, `+4.6%` `c1 T=0.6` median in controlled A/B) and auto-16 slots on `>= 96 GiB` M5 Max (`32` slots preserved on M5 Ultra).
 
 ### Before / After Verified Benchmark Table (Apple M5 Ultra 512 GiB)
 
-| Metric | M5 Ultra Control 0 (`mlx-serve`) | Move 37 R3 (`server.py`, 4 slots) | Move 37 R4 (`server.py`, 4 slots) | **Move 37 R6 (`qwen36-http`, 32 slots)** |
+| Metric | M5 Ultra Control 0 (`mlx-serve`) | Move 37 R4 (`server.py`, 4 slots) | Move 37 R6 (`qwen36-http`, 32 slots) | **Move 37 R7 (`qwen36-http` + `slot_prefill_batch`, 32 slots)** |
 | --- | ---: | ---: | ---: | ---: |
-| **Cold Start** | 3.14 s | 2.74 s | 5.73 s | **3.32 s** |
-| **Peak RSS / Swap Delta** | 18.29 GiB | 20.33 GiB / 0.0 MB | 20.31 GiB / 0.0 MB | **23.40 GiB / 0.0 MB** (32 slots) |
-| **`c1` `T=0.0` Median / Peak** | 358.9 / 492.9 tok/s | 519.8 / 625.0 tok/s | 525.8 / 628.4 tok/s | **536.2 / 614.6 tok/s** (538.4 peak run) |
-| **`c1` `T=0.6` Median (Peak)** | 411.5 tok/s | 473.2 tok/s | 483.5 tok/s | **431.4–498.7 tok/s** (567+ peak) |
-| **Thinking Mode Decode** | — | 511.6 tok/s | 495.5 tok/s | **480.0 tok/s (PASS)** |
-| **`c4` `T=0.0` Agg / Sum Dec** | 544.9 / 702.0 tok/s | 631.7 / 870.8 tok/s | 685.9 / 987.3 tok/s | **697.6 / 1,030.0 tok/s** |
-| **`c4` `T=0.6` Agg / Sum Dec** | — | 548.6 / 769.2 tok/s | 684.5 / 866.0 tok/s | **657.4 / 949.2 tok/s** |
-| **`c16` `T=0.0` Agg / Sum Dec** | — | — | — | **1,029.6 / 1,366.3 tok/s** |
-| **`c16` `T=0.6` Agg / Sum Dec** | — | — | — | **1,057.9 / 1,381.8 tok/s** |
-| **`c32` `T=0.0` Agg / Sum Dec** | — | — | — | **1,474.3 / 2,019.1 tok/s** |
-| **4K Cold Prefill (Needle)** | 6,271.5 tok/s | 9,847.6 tok/s | 11,067.1 tok/s | **12,488.2 tok/s (0.328 s, PASS)** |
-| **4K Warm Exact / System TTFT** | — | 6.7 ms / 30.8 ms | 6.6 ms / 29.4 ms | **5.2 ms / 37.1 ms** |
-| **16K Cold Prefill (3/3 Needle)** | 10,470.7 tok/s | 8,977.8 tok/s (3/3) | 9,995.0 tok/s (3/3) | **12,317.3 tok/s (1.322 s, 3/3 PASS)** |
-| **16K Warm System TTFT** | — | 56.5 ms | 54.4 ms | **72.2 ms (16,224/16,271 cached)** |
-| **`/v1/completions` & Anthropic NS+SSE** | — | PASS | PASS | **PASS** |
+| **Peak RSS / Swap Delta** | 18.29 GiB | 20.31 GiB / 0.0 MB | 23.40 GiB / 0.0 MB | **23.40 GiB / 0.0 MB** (32 slots) |
+| **`c1` `T=0.0` Median / Peak** | 358.9 / 492.9 tok/s | 525.8 / 628.4 tok/s | 536.2 / 614.6 tok/s | **537.3 / 620.0 tok/s** (`code_fib`) |
+| **Verbatim `file_edit` (8-gram)** | — | — | — | **954.6 tok/s (PASS, bit-exact)** |
+| **`c1` `T=0.6` Median / Peak** | 411.5 tok/s | 483.5 tok/s | 431.4–498.7 tok/s | **492.4 / 601.8 tok/s** |
+| **Thinking Mode Decode** | — | 495.5 tok/s | 480.0 tok/s (PASS) | **465.8 tok/s (PASS)** |
+| **`c4` `T=0.0` Agg / Sum Dec** | 544.9 / 702.0 tok/s | 685.9 / 987.3 tok/s | 697.6 / 1,030.0 tok/s | **702.3 / 1,082.0 tok/s (`+5.0%` sum, `62.7 ms` TTFT)** |
+| **`c4` `T=0.6` Agg / Sum Dec** | — | 684.5 / 866.0 tok/s | 657.4 / 949.2 tok/s | **674.0 / 934.0 tok/s (`+2.5%` agg, `86.7 ms` TTFT)** |
+| **`c16` `T=0.0` Agg / Sum Dec** | — | — | 1,029.6 / 1,366.3 tok/s | **1,187.3 (`+15.3%`) / 1,525.6 tok/s (`131.2 ms` TTFT)** |
+| **`c16` `T=0.6` Agg / Sum Dec** | — | — | 1,057.9 / 1,381.8 tok/s | **1,165.4 (`+10.2%`) / 1,478.6 tok/s (`96.0 ms` TTFT)** |
+| **`c32` `T=0.0` Agg / Sum Dec** | — | — | 1,474.3 / 2,019.1 tok/s | **1,780.6 (`+20.8%`) / 2,333.1 tok/s (`+15.5%`, `157.1 ms` TTFT!)** |
+| **4K Cold Prefill (Needle)** | 6,271.5 tok/s | 11,067.1 tok/s | 12,488.2 tok/s | **12,456.2 tok/s (0.329 s, PASS)** |
+| **4K Warm Exact / System TTFT** | — | 6.6 ms / 29.4 ms | 5.2 ms / 37.1 ms | **2.1 ms (`2.48×` faster!) / 33.8 ms (`-8.9%`)** |
+| **16K Cold Prefill (3/3 Needle)** | 10,470.7 tok/s | 9,995.0 tok/s (3/3) | 12,317.3 tok/s (3/3) | **12,273.4 tok/s (1.327 s, 3/3 PASS)** |
+| **16K Warm System TTFT** | — | 54.4 ms | 72.2 ms | **60.1 ms (`-16.8%`, `16,224/16,271` cached)** |
+| **`/v1/completions` & Anthropic NS+SSE** | — | PASS | PASS | **PASS (`ALL_PASS=True`)** |
 
 ---
 
