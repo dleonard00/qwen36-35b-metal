@@ -556,6 +556,89 @@ kernel void gemm_mlx4_nax_m32(
     gemm_mlx4_nax_impl<32>(A, W, S, B_bias, aux, C, p, smW, tgid, tid);
 }
 
+kernel void gemm_mlx4_nax_m64(
+    device bfloat* A [[buffer(0)]], device const uint32_t* W [[buffer(1)]],
+    device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
+    device const bfloat* aux [[buffer(4)]], device void* C [[buffer(5)]],
+    constant MlxParams& p [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup bfloat smW[8192];
+    gemm_mlx4_nax_impl<64>(A, W, S, B_bias, aux, C, p, smW, tgid, tid);
+}
+
+// Move 37 R9: 8-SG Single-Buffered 8 KB BM=128/256, BN=64, BK=64 MLX4 NAX GEMM (4 TGs/core = 32 SGs/core!)
+template <int BM>
+inline void gemm_mlx4_nax_sb8_impl(
+    device bfloat* A, device const uint32_t* W, device const bfloat* S, device const bfloat* B_bias,
+    device const bfloat* aux, device void* C, constant MlxParams& p,
+    threadgroup bfloat* smW, uint2 tgid, uint tid
+) {
+    uint num_n = (p.N + 63u) >> 6;
+    uint n0 = stripe_tile_id(tgid.x, num_n) * 64u;
+    uint m0 = tgid.y * (uint)BM;
+    if (n0 >= p.N || m0 >= p.M) return;
+
+    auto tA   = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(A, dextents<int32_t, 2>((int32_t)p.K, (int32_t)p.M));
+    auto tSmW = tensor<threadgroup bfloat, extents<int32_t, 64, 64>, tensor_inline>(smW, extents<int32_t, 64, 64>());
+
+    constexpr auto desc = matmul2d_descriptor(BM, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    auto cC = op.template get_destination_cooperative_tensor<decltype(tA.slice(0, 0)), decltype(tSmW), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cC.get_capacity(); ++i) if (cC.is_valid_element(i)) cC[i] = 0.0f;
+
+    uint kw = p.K >> 3;
+    uint kg = p.K >> 6;
+    uint r_loc = tid >> 2;          // 0..63
+    uint c_off = (tid & 3u) * 16u;  // 0, 16, 32, 48 -> uint2 (8B = 16 nibbles)
+    uint r_glob = n0 + r_loc;
+    bool valid_r = (r_glob < p.N);
+    threadgroup bfloat4* dst = (threadgroup bfloat4*)(smW + r_loc * 64u + c_off);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
+        if (valid_r) {
+            uint g = k0 >> 6;
+            float sc = (float)S[(uint64_t)r_glob * kg + g];
+            float bi = (float)B_bias[(uint64_t)r_glob * kg + g];
+            uint2 q = *(device const uint2*)(W + (uint64_t)r_glob * kw + ((k0 + c_off) >> 3));
+            unpack_u4_8_to_bf4(q.x, sc, bi, dst + 0u);
+            unpack_u4_8_to_bf4(q.y, sc, bi, dst + 2u);
+        } else {
+            dst[0] = bfloat4(float4(0.0f)); dst[1] = bfloat4(float4(0.0f));
+            dst[2] = bfloat4(float4(0.0f)); dst[3] = bfloat4(float4(0.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA = tA.slice((int32_t)k0, (int32_t)m0);
+        op.run(mA, tSmW, cC);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    bool is_bf = (p.flags & 1u) != 0u;
+    bool add_r = (p.flags & 2u) != 0u;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cC.get_capacity(); ++i) {
+        if (cC.is_valid_element(i)) {
+            auto idx = cC.get_multidimensional_index(i);
+            uint col = n0 + (uint)idx[0];
+            uint row = m0 + (uint)idx[1];
+            if (row < p.M && col < p.N) {
+                uint64_t off = (uint64_t)row * p.N + col;
+                float val = cC[i];
+                if (add_r) val += (float)aux[off];
+                if (is_bf) ((device bfloat*)C)[off] = (bfloat)val;
+                else       ((device float*)C)[off]  = val;
+            }
+        }
+    }
+}
+
+kernel void gemm_mlx4_nax_m128_sb8(
+    device bfloat* A [[buffer(0)]], device const uint32_t* W [[buffer(1)]],
+    device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
+    device const bfloat* aux [[buffer(4)]], device void* C [[buffer(5)]],
+    constant MlxParams& p [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_mlx4_nax_sb8_impl<128>(A, W, S, B_bias, aux, C, p, smW, tgid, tid); }
+
 // Move 37 R5: 8-SG 16KB Single-Buf BM=128, BN=64, BK=128 MLX4 NAX GEMM (full uint4 16B loads + 2x NAX K-dim!)
 kernel void gemm_mlx4_nax_m128_bk128_1b(
     device bfloat* A [[buffer(0)]], device const uint32_t* W [[buffer(1)]],
@@ -932,6 +1015,13 @@ kernel void gemm_mlx4_nax_bn32_m32(
     constant MlxParams& p [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) { threadgroup bfloat smW[4096]; gemm_mlx4_nax_bn32_impl<32>(A, W, S, B_bias, aux, C, p, smW, tgid, tid); }
 
+kernel void gemm_mlx4_nax_bn32_m64(
+    device bfloat* A [[buffer(0)]], device const uint32_t* W [[buffer(1)]],
+    device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
+    device const bfloat* aux [[buffer(4)]], device void* C [[buffer(5)]],
+    constant MlxParams& p [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_mlx4_nax_bn32_impl<64>(A, W, S, B_bias, aux, C, p, smW, tgid, tid); }
+
 // Split-K 8 KB Coalesced BN=32 BK=128 MLX4 NAX for skinny N<=4096 (out_proj, o_proj): grid = (ceil(N/32), SK, 1)
 struct MlxSkParams { uint32_t M, N, K, sk; };
 
@@ -1021,6 +1111,20 @@ kernel void gemm_mlx4_nax_sk_m32(
     device float* partial [[buffer(4)]], constant MlxSkParams& p [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) { threadgroup bfloat smW[4096]; gemm_mlx4_nax_sk_impl<32>(A, W, S, B_bias, partial, p, smW, tgid, tid); }
+
+kernel void gemm_mlx4_nax_sk_m64(
+    device bfloat* A [[buffer(0)]], device const uint32_t* W [[buffer(1)]],
+    device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
+    device float* partial [[buffer(4)]], constant MlxSkParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_mlx4_nax_sk_impl<64>(A, W, S, B_bias, partial, p, smW, tgid, tid); }
+
+kernel void gemm_mlx4_nax_sk_m128(
+    device bfloat* A [[buffer(0)]], device const uint32_t* W [[buffer(1)]],
+    device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
+    device float* partial [[buffer(4)]], constant MlxSkParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[4096]; gemm_mlx4_nax_sk_impl<128>(A, W, S, B_bias, partial, p, smW, tgid, tid); }
 
 struct SkReduceParams { uint32_t total, sk, flags; };
 kernel void splitk_reduce_f32(
@@ -3777,7 +3881,9 @@ kernel void moe_pf_up_nax_mlx4_small(
     device const bfloat*   Sp = is_up ? Su : Sg;
     device const bfloat*   Bp = is_up ? Bu : Bg;
     device bfloat* out_p = is_up ? act_up : act_gate;
-    if (mc <= 32)      moe_pf_up_bk64_small_impl<32> (x_packed, Wp, Sp, Bp, r_glob, r_loc, c_off, m0, mc, n0, smW_pair, out_p);
+    if (mc <= 8)       moe_pf_up_bk64_small_impl<8>  (x_packed, Wp, Sp, Bp, r_glob, r_loc, c_off, m0, mc, n0, smW_pair, out_p);
+    else if (mc <= 16) moe_pf_up_bk64_small_impl<16> (x_packed, Wp, Sp, Bp, r_glob, r_loc, c_off, m0, mc, n0, smW_pair, out_p);
+    else if (mc <= 32) moe_pf_up_bk64_small_impl<32> (x_packed, Wp, Sp, Bp, r_glob, r_loc, c_off, m0, mc, n0, smW_pair, out_p);
     else if (mc <= 64) moe_pf_up_bk64_small_impl<64> (x_packed, Wp, Sp, Bp, r_glob, r_loc, c_off, m0, mc, n0, smW_pair, out_p);
     else               moe_pf_up_bk64_small_impl<128>(x_packed, Wp, Sp, Bp, r_glob, r_loc, c_off, m0, mc, n0, smW_pair, out_p);
 }
@@ -3955,7 +4061,9 @@ kernel void moe_pf_dn_nax_mlx4_small(
     uint r_loc = tid >> 2;
     uint c_off = (tid & 3u) * 16u;
     uint64_t r_glob = (uint64_t)e * 2048ull + h0 + r_loc;
-    if (mc <= 32)      moe_pf_dn_bk64_small_impl<32> (act_packed, Wd, Sd, Bd, r_glob, r_loc, c_off, m0, mc, h0, smW_pair, y_packed);
+    if (mc <= 8)       moe_pf_dn_bk64_small_impl<8>  (act_packed, Wd, Sd, Bd, r_glob, r_loc, c_off, m0, mc, h0, smW_pair, y_packed);
+    else if (mc <= 16) moe_pf_dn_bk64_small_impl<16> (act_packed, Wd, Sd, Bd, r_glob, r_loc, c_off, m0, mc, h0, smW_pair, y_packed);
+    else if (mc <= 32) moe_pf_dn_bk64_small_impl<32> (act_packed, Wd, Sd, Bd, r_glob, r_loc, c_off, m0, mc, h0, smW_pair, y_packed);
     else if (mc <= 64) moe_pf_dn_bk64_small_impl<64> (act_packed, Wd, Sd, Bd, r_glob, r_loc, c_off, m0, mc, h0, smW_pair, y_packed);
     else               moe_pf_dn_bk64_small_impl<128>(act_packed, Wd, Sd, Bd, r_glob, r_loc, c_off, m0, mc, h0, smW_pair, y_packed);
 }
@@ -7242,3 +7350,17 @@ kernel void gemm_mlx8_nax_sk_m32(
     device float* partial [[buffer(4)]], constant MlxSkParams& p [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) { threadgroup bfloat smW[1024]; gemm_mlx8_nax_sk_impl<32>(A, W, S, B_bias, partial, p, smW, tgid, tid); }
+
+kernel void gemm_mlx8_nax_sk_m64(
+    device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
+    device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
+    device float* partial [[buffer(4)]], constant MlxSkParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[1024]; gemm_mlx8_nax_sk_impl<64>(A, W, S, B_bias, partial, p, smW, tgid, tid); }
+
+kernel void gemm_mlx8_nax_sk_m128(
+    device bfloat* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
+    device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
+    device float* partial [[buffer(4)]], constant MlxSkParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) { threadgroup bfloat smW[1024]; gemm_mlx8_nax_sk_impl<128>(A, W, S, B_bias, partial, p, smW, tgid, tid); }

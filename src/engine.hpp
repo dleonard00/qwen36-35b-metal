@@ -148,6 +148,8 @@ public:
     bool     use_wy_c64_ = false;
     bool     use_wy_dv64_ = false; // dv=32 (10KB, 128-TG) won A/B by -18ms@4K / -71ms@16K!
     bool     use_moe_fused_up_ = false; // QWEN36_MOE_FUSED_UP=1 A/B candidate
+    bool     use_dense_m64_    = true;  // QWEN36_DENSE_M64=1: Move 37 R9 BM=64/128 dense + lm_head!
+    bool     lazy_gdn_         = false; // QWEN36_LAZY_GDN=1: force GDN/DF state into lazy kv_arena_ (off on Ultra -> dual-die!)
     bool     use_ngram_        = true;  // QWEN36_NGRAM=1: zero-cost escalating 8-gram prompt lookup (T=0 greedy)
     int      topk_mode_        = 0;     // QWEN36_TOPK_MODE: 0=GPU always, 1=Hybrid (NEON c1, GPU c4+), 2=NEON always
     uint32_t pf_chunk_         = 4096u; // QWEN36_PF_CHUNK: 4096 (single-shot <=5120) -> +17.7% 16K prefill & -2 GiB scratch!
@@ -188,23 +190,30 @@ public:
     MMPipeline* p_gemv_mlx8       = nullptr;
     MMPipeline* p_gemm_mlx4_m8    = nullptr;
     MMPipeline* p_gemm_mlx4_m32   = nullptr;
+    MMPipeline* p_gemm_mlx4_m64   = nullptr;
     MMPipeline* p_gemm_mlx4_m128  = nullptr;
     MMPipeline* p_gemm_mlx4_m128_8sg = nullptr;
+    MMPipeline* p_gemm_mlx4_m128_sb8 = nullptr;
     MMPipeline* p_gemm_mlx4_m128_bk128_1b = nullptr;
     MMPipeline* p_gemm_mlx4_m128_bk128_db = nullptr;
     MMPipeline* p_gemm_mlx4_m128n128_8sg = nullptr;
     MMPipeline* p_gemm_mlx4_bn32_m8  = nullptr;
     MMPipeline* p_gemm_mlx4_bn32_m16 = nullptr;
     MMPipeline* p_gemm_mlx4_bn32_m32 = nullptr;
+    MMPipeline* p_gemm_mlx4_bn32_m64 = nullptr;
     MMPipeline* p_gemm_mlx4_sk_m8    = nullptr;
     MMPipeline* p_gemm_mlx4_sk_m16   = nullptr;
     MMPipeline* p_gemm_mlx4_sk_m32   = nullptr;
+    MMPipeline* p_gemm_mlx4_sk_m64   = nullptr;
+    MMPipeline* p_gemm_mlx4_sk_m128  = nullptr;
     MMPipeline* p_splitk_reduce      = nullptr;
     MMPipeline* p_gemm_mlx8_m32   = nullptr;
     MMPipeline* p_gemm_mlx8_m128  = nullptr;
     MMPipeline* p_gemm_mlx8_sk_m8 = nullptr;
     MMPipeline* p_gemm_mlx8_sk_m16= nullptr;
     MMPipeline* p_gemm_mlx8_sk_m32= nullptr;
+    MMPipeline* p_gemm_mlx8_sk_m64= nullptr;
+    MMPipeline* p_gemm_mlx8_sk_m128= nullptr;
     MMPipeline* p_gdn_conv        = nullptr;
     MMPipeline* p_gdn_conv_pf     = nullptr;
     MMPipeline* p_gdn_conv_tail   = nullptr;
@@ -360,10 +369,10 @@ public:
         auto dp = [&](MMPipeline*& p) { if (p) { mm_pipeline_destroy(p); p = nullptr; } };
         dp(p_first_touch); dp(p_embed_mlx4); dp(p_rms_norm);
         dp(p_gemv_mlx4); dp(p_gemv_mlx4_2r); dp(p_gemv_mlx4_b1); dp(p_gemv_mlx8);
-        dp(p_gemm_mlx4_m8); dp(p_gemm_mlx4_m32); dp(p_gemm_mlx4_m128); dp(p_gemm_mlx4_m128_8sg); dp(p_gemm_mlx4_m128_bk128_1b); dp(p_gemm_mlx4_m128_bk128_db); dp(p_gemm_mlx4_m128n128_8sg);
-        dp(p_gemm_mlx4_bn32_m8); dp(p_gemm_mlx4_bn32_m16); dp(p_gemm_mlx4_bn32_m32);
-        dp(p_gemm_mlx4_sk_m8); dp(p_gemm_mlx4_sk_m16); dp(p_gemm_mlx4_sk_m32); dp(p_splitk_reduce);
-        dp(p_gemm_mlx8_m32); dp(p_gemm_mlx8_m128); dp(p_gemm_mlx8_sk_m8); dp(p_gemm_mlx8_sk_m16); dp(p_gemm_mlx8_sk_m32);
+        dp(p_gemm_mlx4_m8); dp(p_gemm_mlx4_m32); dp(p_gemm_mlx4_m64); dp(p_gemm_mlx4_m128); dp(p_gemm_mlx4_m128_8sg); dp(p_gemm_mlx4_m128_sb8); dp(p_gemm_mlx4_m128_bk128_1b); dp(p_gemm_mlx4_m128_bk128_db); dp(p_gemm_mlx4_m128n128_8sg);
+        dp(p_gemm_mlx4_bn32_m8); dp(p_gemm_mlx4_bn32_m16); dp(p_gemm_mlx4_bn32_m32); dp(p_gemm_mlx4_bn32_m64);
+        dp(p_gemm_mlx4_sk_m8); dp(p_gemm_mlx4_sk_m16); dp(p_gemm_mlx4_sk_m32); dp(p_gemm_mlx4_sk_m64); dp(p_gemm_mlx4_sk_m128); dp(p_splitk_reduce);
+        dp(p_gemm_mlx8_m32); dp(p_gemm_mlx8_m128); dp(p_gemm_mlx8_sk_m8); dp(p_gemm_mlx8_sk_m16); dp(p_gemm_mlx8_sk_m32); dp(p_gemm_mlx8_sk_m64); dp(p_gemm_mlx8_sk_m128);
         dp(p_gdn_conv); dp(p_gdn_conv_pf); dp(p_gdn_conv_tail); dp(p_gdn_gb); dp(p_gdn_rec); dp(p_gdn_rec_4dv); dp(p_gdn_wy_s1); dp(p_gdn_wy_s2); dp(p_gdn_wy_s2_dv64); dp(p_gdn_wy_s1_c64); dp(p_gdn_wy_s2_c64); dp(p_gdn_save_x); dp(p_gdn_conv_commit); dp(p_gdn_ng);
         dp(p_fa_prep); dp(p_fa_dec); dp(p_fa_pf_nax); dp(p_fa_pf_nax_q64); dp(p_fa_pf_gqa32_bk64); dp(p_fa_pf_gqa32_bk128); dp(p_fa_pf_gqa32_bk128_8sg); dp(p_fa_pf_gqa32_bk128_2b);
         dp(p_moe_router); dp(p_moe_router_dedup); dp(p_moe_up_b1); dp(p_moe_dn_b1);
@@ -431,7 +440,12 @@ public:
         t_ver_bt_cal_ = 0u;
         for (uint32_t bt = 0; bt <= MAX_VERIFY_B_CAP; ++bt) {
             if (bt <= 8u) t_ver_bt_ema_[bt] = t_ver_ema_[bt];
-            else if (is_ultra) t_ver_bt_ema_[bt] = 10.50 + 0.22 * (double)bt;
+            else if (is_ultra) {
+                // Move 37 R9 M5 Ultra verified piecewise curve (dedup B<=32 + 8-SG BM=8..128 MoE & BM=64/128 dense B>=33!)
+                if (bt <= 32u)       t_ver_bt_ema_[bt] = 10.50 + 0.240 * (double)bt;
+                else if (bt <= 128u) t_ver_bt_ema_[bt] = 18.20 + 0.105 * (double)(bt - 32u);
+                else                 t_ver_bt_ema_[bt] = 28.30 + 0.175 * (double)(bt - 128u);
+            }
             else t_ver_bt_ema_[bt] = (bt <= 64u) ? (6.90 + 0.49 * (double)bt) : (38.26 + 0.44 * (double)(bt - 64u));
         }
         for (uint32_t ns = 1; ns <= MAX_SLOTS_CAP; ++ns) {
@@ -447,6 +461,9 @@ public:
         if (const char* wc = std::getenv("QWEN36_WY_C64")) use_wy_c64_ = (std::atoi(wc) != 0);
         if (const char* wd = std::getenv("QWEN36_WY_DV64")) use_wy_dv64_ = (std::atoi(wd) != 0);
         if (const char* mf = std::getenv("QWEN36_MOE_FUSED_UP")) use_moe_fused_up_ = (std::atoi(mf) != 0);
+        if (const char* dm = std::getenv("QWEN36_DENSE_M64")) use_dense_m64_ = (std::atoi(dm) != 0);
+        lazy_gdn_ = !is_ultra; // UltraFusion dual-die: keep GDN+DF state GPU-first-touched in s_arena_!
+        if (const char* lg = std::getenv("QWEN36_LAZY_GDN")) lazy_gdn_ = (std::atoi(lg) != 0);
         if (const char* ng = std::getenv("QWEN36_NGRAM")) use_ngram_ = (std::atoi(ng) != 0);
         if (const char* tm = std::getenv("QWEN36_TOPK_MODE")) topk_mode_ = std::atoi(tm);
         if (const char* pc = std::getenv("QWEN36_PF_CHUNK")) pf_chunk_ = std::clamp<uint32_t>((uint32_t)std::atoi(pc), 1024u, MAX_CHUNK);
@@ -473,23 +490,30 @@ public:
         p_gemv_mlx8       = mk("gemv_mlx8_mb");
         p_gemm_mlx4_m8    = mk("gemm_mlx4_nax_m8");
         p_gemm_mlx4_m32   = mk("gemm_mlx4_nax_m32");
+        p_gemm_mlx4_m64   = mk("gemm_mlx4_nax_m64");
         p_gemm_mlx4_m128  = mk("gemm_mlx4_nax_m128");
         p_gemm_mlx4_m128_8sg = mk("gemm_mlx4_nax_m128_8sg");
+        p_gemm_mlx4_m128_sb8 = mk("gemm_mlx4_nax_m128_sb8");
         p_gemm_mlx4_m128_bk128_1b = mk("gemm_mlx4_nax_m128_bk128_1b");
         p_gemm_mlx4_m128_bk128_db = mk("gemm_mlx4_nax_m128_bk128_db");
         p_gemm_mlx4_m128n128_8sg = mk("gemm_mlx4_nax_m128n128_8sg");
         p_gemm_mlx4_bn32_m8  = mk("gemm_mlx4_nax_bn32_m8");
         p_gemm_mlx4_bn32_m16 = mk("gemm_mlx4_nax_bn32_m16");
         p_gemm_mlx4_bn32_m32 = mk("gemm_mlx4_nax_bn32_m32");
+        p_gemm_mlx4_bn32_m64 = mk("gemm_mlx4_nax_bn32_m64");
         p_gemm_mlx4_sk_m8    = mk("gemm_mlx4_nax_sk_m8");
         p_gemm_mlx4_sk_m16   = mk("gemm_mlx4_nax_sk_m16");
         p_gemm_mlx4_sk_m32   = mk("gemm_mlx4_nax_sk_m32");
+        p_gemm_mlx4_sk_m64   = mk("gemm_mlx4_nax_sk_m64");
+        p_gemm_mlx4_sk_m128  = mk("gemm_mlx4_nax_sk_m128");
         p_splitk_reduce      = mk("splitk_reduce_f32");
         p_gemm_mlx8_m32   = mk("gemm_mlx8_nax_m32");
         p_gemm_mlx8_m128  = mk("gemm_mlx8_nax_m128");
         p_gemm_mlx8_sk_m8 = mk("gemm_mlx8_nax_sk_m8");
         p_gemm_mlx8_sk_m16= mk("gemm_mlx8_nax_sk_m16");
         p_gemm_mlx8_sk_m32= mk("gemm_mlx8_nax_sk_m32");
+        p_gemm_mlx8_sk_m64= mk("gemm_mlx8_nax_sk_m64");
+        p_gemm_mlx8_sk_m128= mk("gemm_mlx8_nax_sk_m128");
         p_gdn_conv        = mk("gdn_conv_silu_qk_norm");
         p_gdn_conv_pf     = mk("gdn_conv_silu_qk_norm_pf");
         p_gdn_conv_tail   = mk("gdn_conv_write_tail");
@@ -588,17 +612,21 @@ public:
         size_t conv_bytes = (size_t)(2u * max_slots_) * 3ull * Qwen36Config::GDN_CONV_DIM * 2ull;
         size_t ssm_bytes  = (size_t)(2u * max_slots_) * Qwen36Config::GDN_V_HEADS * 128ull * 128ull * 4ull;
         size_t df_kv_bytes = (size_t)max_slots_ * DF_RING * Qwen36Config::DF_KV_HEADS * Qwen36Config::DF_HEAD_DIM * 2ull;
-        // Move 37 R8: Split Lazy kv_arena_ (GPU-demand faulted, zero upfront first_touch!) vs Eager s_arena_ (scratch only).
+        // Move 37 R9: Keep giant FA KV lazy in kv_arena_, while on UltraFusion (is_ultra) allocate GDN+DF state
+        // in eager GPU-first-touched s_arena_ so CPU memset in slot_reset() NEVER pins GDN layers onto Die 0!
+        size_t gdn_df_bytes = (size_t)Qwen36Config::NUM_GDN_LAYERS * (conv_bytes + ssm_bytes)
+                            + (W_.dflash.loaded ? (size_t)(2u * Qwen36Config::DF_LAYERS) * df_kv_bytes : 0ull);
         size_t est_kv = (size_t)(2u * Qwen36Config::NUM_FA_LAYERS + (alloc_mtp_kv ? 2u : 0u)) * kv_layer_bytes
-                      + (size_t)Qwen36Config::NUM_GDN_LAYERS * (conv_bytes + ssm_bytes)
-                      + (W_.dflash.loaded ? (size_t)(2u * Qwen36Config::DF_LAYERS) * df_kv_bytes : 0ull);
+                      + (lazy_gdn_ ? gdn_df_bytes : 0ull);
         size_t kv_slab_sz = (est_kv > (8ull << 30)) ? (8ull << 30) : (4ull << 30);
         kv_arena_ = std::make_unique<MetalArena>(ctx_, kv_slab_sz, est_kv);
 
         size_t est_scratch = (size_t)Qwen36Config::NUM_GDN_LAYERS * (size_t)max_verify_b_ * 65536ull
-                           + (size_t)(1.50 * 1073741824.0) + (size_t)max_verify_b_ * Qwen36Config::VOCAB_SIZE * 4ull;
+                           + (size_t)(1.50 * 1073741824.0) + (size_t)max_verify_b_ * Qwen36Config::VOCAB_SIZE * 4ull
+                           + (lazy_gdn_ ? 0ull : gdn_df_bytes);
         size_t sc_slab_sz = (est_scratch > (4ull << 30)) ? (4ull << 30) : (2ull << 30);
         s_arena_ = std::make_unique<MetalArena>(ctx_, sc_slab_sz, est_scratch);
+        MetalArena* gdn_arena = lazy_gdn_ ? kv_arena_.get() : s_arena_.get();
         for (uint32_t i = 0; i < Qwen36Config::NUM_FA_LAYERS; ++i) {
             kv_fa_k[i] = kv_arena_->alloc(kv_layer_bytes);
             kv_fa_v[i] = kv_arena_->alloc(kv_layer_bytes);
@@ -609,8 +637,8 @@ public:
         }
 
         for (uint32_t i = 0; i < Qwen36Config::NUM_GDN_LAYERS; ++i) {
-            gdn_conv[i]   = kv_arena_->alloc(conv_bytes);
-            gdn_ssm[i]    = kv_arena_->alloc(ssm_bytes);
+            gdn_conv[i]   = gdn_arena->alloc(conv_bytes);
+            gdn_ssm[i]    = gdn_arena->alloc(ssm_bytes);
             ver_gdn_x[i]  = s_arena_->alloc((size_t)max_verify_b_ * Qwen36Config::GDN_CONV_DIM * 2ull);
             ver_gdn_q[i]  = s_arena_->alloc((size_t)max_verify_b_ * Qwen36Config::GDN_Q_DIM * 2ull);
             ver_gdn_k[i]  = s_arena_->alloc((size_t)max_verify_b_ * Qwen36Config::GDN_K_DIM * 2ull);
@@ -681,7 +709,7 @@ public:
         sc_blk_val    = s_arena_->alloc((size_t)max_verify_b_ * ARGMAX_BLOCKS * 4ull);
         sc_blk_idx    = s_arena_->alloc((size_t)max_verify_b_ * ARGMAX_BLOCKS * 4ull);
         sc_argmax_out = s_arena_->alloc((size_t)max_verify_b_ * 4ull);
-        sc_sk_tmp     = s_arena_->alloc(8ull * 32ull * 4096ull * 4ull);
+        sc_sk_tmp     = s_arena_->alloc(8ull * 64ull * 4096ull * 4ull);
 
         // Wave 2 (oMLX PR #6203 inspired): GPU Top-K scratch aliased onto sc_x_packed (0 extra RAM!)
         sc_ver_topk_pv = sc_x_packed;
@@ -694,8 +722,8 @@ public:
 
         if (W_.dflash.loaded) {
             for (uint32_t l = 0; l < Qwen36Config::DF_LAYERS; ++l) {
-                df_k_ring[l] = kv_arena_->alloc(df_kv_bytes);
-                df_v_ring[l] = kv_arena_->alloc(df_kv_bytes);
+                df_k_ring[l] = gdn_arena->alloc(df_kv_bytes);
+                df_v_ring[l] = gdn_arena->alloc(df_kv_bytes);
             }
             for (uint32_t t = 0; t < Qwen36Config::DF_NUM_TAPS; ++t) {
                 sc_df_cap_h[t] = s_arena_->alloc(DF_CAP_CAP * Qwen36Config::H * 2ull);
@@ -940,10 +968,11 @@ public:
 
     void enc_linear(const MlxLinear& L, uint64_t X_addr, uint64_t aux_addr, uint64_t Y_addr,
                     uint32_t M, uint32_t flags, bool barrier = true) {
-        if (L.bits == 8 && M >= 9u && M <= 32u && L.N <= 1024u && L.K >= 1024u && (L.K % 64u == 0u)) {
+        uint32_t sk8_max = use_dense_m64_ ? 128u : 32u;
+        if (L.bits == 8 && M >= 9u && M <= sk8_max && L.N <= 1024u && L.K >= 1024u && (L.K % 64u == 0u)) {
             const uint32_t SK = sk_val_;
             struct { uint32_t M, N, K, sk; } skp{M, L.N, L.K, SK};
-            MMPipeline* psk = (M <= 8u) ? p_gemm_mlx8_sk_m8 : ((M <= 16u) ? p_gemm_mlx8_sk_m16 : p_gemm_mlx8_sk_m32);
+            MMPipeline* psk = (M <= 8u) ? p_gemm_mlx8_sk_m8 : ((M <= 16u) ? p_gemm_mlx8_sk_m16 : ((M <= 32u) ? p_gemm_mlx8_sk_m32 : ((M <= 64u) ? p_gemm_mlx8_sk_m64 : p_gemm_mlx8_sk_m128)));
             mm_enc_set_pipeline(ctx_, psk);
             mm_argtable_set_addr(at_, 0, X_addr);
             mm_argtable_set_addr(at_, 1, L.w.gpu_addr);
@@ -966,10 +995,11 @@ public:
             if (barrier) mm_enc_barrier(ctx_);
             return;
         }
-        if (L.bits == 4 && M >= nax_m8_min_ && M <= 32 && (L.K % 128u == 0u) && L.N <= sk_nmax_ && L.K >= 2048u) {
-            const uint32_t SK = (L.N <= 2048u) ? sk_val_ : 4u;
+        uint32_t sk4_max = use_dense_m64_ ? ((L.N <= 2048u) ? 128u : 64u) : 32u;
+        if (L.bits == 4 && M >= nax_m8_min_ && M <= sk4_max && (L.K % 128u == 0u) && L.N <= sk_nmax_ && L.K >= 2048u) {
+            const uint32_t SK = (L.N <= 2048u) ? ((M <= 32u) ? sk_val_ : 4u) : ((M <= 32u) ? 4u : 2u);
             struct { uint32_t M, N, K, sk; } skp{M, L.N, L.K, SK};
-            MMPipeline* psk = (M <= 8) ? p_gemm_mlx4_sk_m8 : ((M <= 16) ? p_gemm_mlx4_sk_m16 : p_gemm_mlx4_sk_m32);
+            MMPipeline* psk = (M <= 8u) ? p_gemm_mlx4_sk_m8 : ((M <= 16u) ? p_gemm_mlx4_sk_m16 : ((M <= 32u) ? p_gemm_mlx4_sk_m32 : ((M <= 64u) ? p_gemm_mlx4_sk_m64 : p_gemm_mlx4_sk_m128)));
             mm_enc_set_pipeline(ctx_, psk);
             mm_argtable_set_addr(at_, 0, X_addr);
             mm_argtable_set_addr(at_, 1, L.w.gpu_addr);
@@ -1009,10 +1039,19 @@ public:
         } else if (L.bits == 4 && M < nax_m8_min_ && M <= 4) {
             mm_enc_set_pipeline(ctx_, p_gemv_mlx4_2r);
             mm_enc_dispatch_tg(ctx_, (L.N + 7u) >> 3, 1, 1, 128, 1, 1);
-        } else if (L.bits == 4 && M >= nax_m8_min_ && M <= 32 && (L.K % 128u == 0u) && !(M > 16 && L.N >= 32768u)) {
-            MMPipeline* pb = (M <= 8) ? p_gemm_mlx4_bn32_m8 : ((M <= 16) ? p_gemm_mlx4_bn32_m16 : p_gemm_mlx4_bn32_m32);
+        } else if (L.bits == 4 && M >= nax_m8_min_ && M <= (use_dense_m64_ ? 64u : 32u) && (L.K % 128u == 0u) && !(M > 16u && L.N >= 32768u)) {
+            MMPipeline* pb = (M <= 8u) ? p_gemm_mlx4_bn32_m8 : ((M <= 16u) ? p_gemm_mlx4_bn32_m16 : ((M <= 32u) ? p_gemm_mlx4_bn32_m32 : p_gemm_mlx4_bn32_m64));
             mm_enc_set_pipeline(ctx_, pb);
             mm_enc_dispatch_tg(ctx_, (L.N + 31u) >> 5, 1, 1, 128, 1, 1);
+        } else if (use_dense_m64_ && L.bits == 4 && M > 32u && M <= 256u && L.N < 32768u && (L.K % 128u == 0u)) {
+            mm_enc_set_pipeline(ctx_, p_gemm_mlx4_bn32_m64);
+            mm_enc_dispatch_tg(ctx_, (L.N + 31u) >> 5, (M + 63u) >> 6, 1, 128, 1, 1);
+        } else if (use_dense_m64_ && L.bits == 4 && L.N >= 32768u && ((M > 32u && M <= 64u) || (M > 128u && M <= 192u))) {
+            mm_enc_set_pipeline(ctx_, p_gemm_mlx4_m64);
+            mm_enc_dispatch_tg(ctx_, (L.N + 63u) >> 6, (M + 63u) >> 6, 1, 128, 1, 1);
+        } else if (use_dense_m64_ && L.bits == 4 && L.N >= 32768u && M > 64u && M <= 256u) {
+            mm_enc_set_pipeline(ctx_, p_gemm_mlx4_m128_sb8);
+            mm_enc_dispatch_tg(ctx_, (L.N + 63u) >> 6, (M + 127u) >> 7, 1, 256, 1, 1);
         } else if (M <= 8) {
             mm_enc_set_pipeline(ctx_, (L.bits == 8) ? p_gemv_mlx8 : p_gemv_mlx4);
             mm_enc_dispatch_tg(ctx_, (L.N + 3u) >> 2, (M + 7u) >> 3, 1, 128, 1, 1);
@@ -1022,8 +1061,11 @@ public:
         } else if (L.bits == 8) {
             mm_enc_set_pipeline(ctx_, p_gemm_mlx8_m32);
             mm_enc_dispatch_tg(ctx_, (L.N + 63u) >> 6, (M + 31u) >> 5, 1, 128, 1, 1);
-        } else if (M >= 96 && (((L.N + 63u) >> 6) * ((M + 127u) >> 7) >= 80u)) {
-            if (m128_mode_ == 4 && (L.K % 128u == 0u)) {
+        } else if (M >= 96u && (((L.N + 63u) >> 6) * ((M + 127u) >> 7) >= 80u)) {
+            if (m128_mode_ == 5) {
+                mm_enc_set_pipeline(ctx_, p_gemm_mlx4_m128_sb8);
+                mm_enc_dispatch_tg(ctx_, (L.N + 63u) >> 6, (M + 127u) >> 7, 1, 256, 1, 1);
+            } else if (m128_mode_ == 4 && (L.K % 128u == 0u)) {
                 mm_enc_set_pipeline(ctx_, p_gemm_mlx4_m128_bk128_db);
                 mm_enc_dispatch_tg(ctx_, (L.N + 63u) >> 6, (M + 127u) >> 7, 1, 256, 1, 1);
             } else if (m128_mode_ == 3 && (L.K % 128u == 0u)) {
@@ -1094,14 +1136,15 @@ public:
     }
 
     void enc_moe_block(const MoeWeights& mw, uint64_t norm_addr, uint64_t h_addr, uint32_t B) {
-        if (B >= 9u && B <= 32u && mw.router_all.bits == 8 && mw.sh_gate_up.bits == 4 && sk_nmax_ >= 1024u) {
+        if (B >= 9u && B <= (use_dense_m64_ ? 64u : 32u) && mw.router_all.bits == 8 && mw.sh_gate_up.bits == 4 && sk_nmax_ >= 1024u) {
             // Overlap BOTH Split-K dispatches before ONE barrier, then BOTH reductions before ONE barrier!
-            const uint32_t SK = sk_val_;
+            const uint32_t SK_r = sk_val_;
+            const uint32_t SK_s = (B <= 32u) ? sk_val_ : 4u;
             uint64_t tmp_r = sc_sk_tmp.gpu_addr;
-            uint64_t tmp_s = sc_sk_tmp.gpu_addr + (2ull << 20); // router_all max = 8*32*257*4 = 263 KB << 2 MB!
+            uint64_t tmp_s = sc_sk_tmp.gpu_addr + (2ull << 20); // router_all max = 8*64*257*4 = 526 KB << 2 MB!
             {
-                struct { uint32_t M, N, K, sk; } skp{B, mw.router_all.N, mw.router_all.K, SK};
-                MMPipeline* psk = (B <= 8u) ? p_gemm_mlx8_sk_m8 : ((B <= 16u) ? p_gemm_mlx8_sk_m16 : p_gemm_mlx8_sk_m32);
+                struct { uint32_t M, N, K, sk; } skp{B, mw.router_all.N, mw.router_all.K, SK_r};
+                MMPipeline* psk = (B <= 8u) ? p_gemm_mlx8_sk_m8 : ((B <= 16u) ? p_gemm_mlx8_sk_m16 : ((B <= 32u) ? p_gemm_mlx8_sk_m32 : p_gemm_mlx8_sk_m64));
                 mm_enc_set_pipeline(ctx_, psk);
                 mm_argtable_set_addr(at_, 0, norm_addr);
                 mm_argtable_set_addr(at_, 1, mw.router_all.w.gpu_addr);
@@ -1110,11 +1153,11 @@ public:
                 mm_argtable_set_addr(at_, 4, tmp_r);
                 mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &skp, sizeof(skp)));
                 mm_enc_set_argtable(ctx_, at_);
-                mm_enc_dispatch_tg(ctx_, (mw.router_all.N + 15u) >> 4, SK, 1, 128, 1, 1);
+                mm_enc_dispatch_tg(ctx_, (mw.router_all.N + 15u) >> 4, SK_r, 1, 128, 1, 1);
             }
             {
-                struct { uint32_t M, N, K, sk; } skp{B, mw.sh_gate_up.N, mw.sh_gate_up.K, SK};
-                MMPipeline* psk = (B <= 8u) ? p_gemm_mlx4_sk_m8 : ((B <= 16u) ? p_gemm_mlx4_sk_m16 : p_gemm_mlx4_sk_m32);
+                struct { uint32_t M, N, K, sk; } skp{B, mw.sh_gate_up.N, mw.sh_gate_up.K, SK_s};
+                MMPipeline* psk = (B <= 8u) ? p_gemm_mlx4_sk_m8 : ((B <= 16u) ? p_gemm_mlx4_sk_m16 : ((B <= 32u) ? p_gemm_mlx4_sk_m32 : p_gemm_mlx4_sk_m64));
                 mm_enc_set_pipeline(ctx_, psk);
                 mm_argtable_set_addr(at_, 0, norm_addr);
                 mm_argtable_set_addr(at_, 1, mw.sh_gate_up.w.gpu_addr);
@@ -1123,11 +1166,11 @@ public:
                 mm_argtable_set_addr(at_, 4, tmp_s);
                 mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &skp, sizeof(skp)));
                 mm_enc_set_argtable(ctx_, at_);
-                mm_enc_dispatch_tg(ctx_, (mw.sh_gate_up.N + 31u) >> 5, SK, 1, 128, 1, 1);
+                mm_enc_dispatch_tg(ctx_, (mw.sh_gate_up.N + 31u) >> 5, SK_s, 1, 128, 1, 1);
             }
             mm_enc_barrier(ctx_);
             {
-                struct { uint32_t total, sk, flags; } rp{B * mw.router_all.N, SK, 1u};
+                struct { uint32_t total, sk, flags; } rp{B * mw.router_all.N, SK_r, 1u};
                 mm_enc_set_pipeline(ctx_, p_splitk_reduce);
                 mm_argtable_set_addr(at_, 0, tmp_r);
                 mm_argtable_set_addr(at_, 1, sc_router_raw.gpu_addr);
@@ -1137,7 +1180,7 @@ public:
                 mm_enc_dispatch_threads(ctx_, (rp.total + 3u) >> 2, 1, 1, 256, 1, 1);
             }
             {
-                struct { uint32_t total, sk, flags; } rp{B * mw.sh_gate_up.N, SK, 1u};
+                struct { uint32_t total, sk, flags; } rp{B * mw.sh_gate_up.N, SK_s, 1u};
                 mm_enc_set_pipeline(ctx_, p_splitk_reduce);
                 mm_argtable_set_addr(at_, 0, tmp_s);
                 mm_argtable_set_addr(at_, 1, sc_sh_gu.gpu_addr);
@@ -1299,7 +1342,7 @@ public:
             mm_enc_dispatch_tg(ctx_, (total_gath + 3u) >> 2, 1, 1, 256, 1, 1);
             mm_enc_barrier(ctx_);
 
-            // Move 37 R6: 16KB BK=64 2-TG/core for B <= 512 (c16/c32 decode!), 32KB BK=128 uint4 for B > 512 (4K/8K prefill!)
+            // Move 37 R9: 16KB BK=64 8-SG BM=8/16/32/64/128 for B <= 512 (97.3% DRAM roofline at B=128!), 32KB BK=128 uint4 for B > 512
             mm_enc_set_pipeline(ctx_, (B <= 512u) ? p_moe_pf_up_small : p_moe_pf_up_nax);
             mm_argtable_set_addr(at_, 0, sc_x_packed.gpu_addr);
             mm_argtable_set_addr(at_, 1, mw.sw_gate.w.gpu_addr);
@@ -3118,11 +3161,14 @@ public:
             slots_[slot].mtp_pos = cached;
         }
 
-        // Detect system / turn boundary (<|im_end|>=248046) or chunk boundary to cache shared prefixes cleanly!
+        // Detect system / turn boundary (2nd-to-last <|im_end|>=248046, handling short & long user questions cleanly!)
         uint32_t split_pt = 0u;
         if (!exact_hit && n_toks >= 256u) {
-            for (uint32_t i = n_toks - 16u; i >= 128u; --i) {
-                if (toks[i] == 248046) { split_pt = i + 1u; break; }
+            uint32_t seen_im_end = 0u;
+            for (uint32_t i = n_toks - 1u; i >= 128u; --i) {
+                if (toks[i] == 248046) {
+                    if (++seen_im_end == 2u) { split_pt = i + 1u; break; }
+                }
             }
         }
         uint32_t last_chunk_snap = (!exact_hit && split_pt == 0u && n_toks > MAX_CHUNK + 64u) ? (((n_toks - 1u) / MAX_CHUNK) * MAX_CHUNK) : 0u;
@@ -4052,7 +4098,7 @@ public:
             constexpr uint32_t DF_BS = Qwen36Config::DF_BLOCK;
             constexpr uint32_t DF_K  = DF_BS - 1u;
             uint32_t bs_lim = max_verify_b_ / B_streams;
-            if (B_streams > 4u) bs_lim = std::min<uint32_t>(bs_lim, 6u);
+            if (B_streams > 16u) bs_lim = std::min<uint32_t>(bs_lim, 6u);
             uint32_t BS_cap = std::min<uint32_t>(DF_BS, std::min<uint32_t>(bs_lim, std::max<uint32_t>(2u, c4_verify_b_)));
             uint32_t K_cap  = BS_cap - 1u;
             constexpr uint32_t TOPK = Qwen36Config::DF_SEL_TOPK;

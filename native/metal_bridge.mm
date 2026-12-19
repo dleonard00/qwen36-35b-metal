@@ -73,6 +73,12 @@ extern "C" {
 
 MMContext* mm_init(const char* metallib_path) {
     @autoreleasepool {
+        static id<NSObject> s_latency_activity = nil;
+        if (!s_latency_activity) {
+            s_latency_activity = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
+                                  reason:@"Qwen3.6 Metal 4.1 low-latency inference"];
+        }
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
             fprintf(stderr, "[metal] MTLCreateSystemDefaultDevice() failed\n");
