@@ -144,7 +144,7 @@ public:
     bool     use_mtp_ = true;
     bool     use_dflash_ = true;
     int      fa_pf_mode_ = 3;    // 0=q32_1h, 1=q64_8sg, 2=gqa32_bk64, 3=gqa32_bk128_4sg (winner!)
-    int      m128_mode_ = 4;     // 0=4sg_n64, 1=8sg_n64_bk64, 3=8sg_bk128_1b, 4=8sg_bk128_db (winner!)
+    int      m128_mode_ = 6;     // 0=4sg_n64, 1=8sg_n64_bk64, 3=8sg_bk128_1b, 4=8sg_bk128_db, 6=lds136_2tg (R10 winner!)
     bool     use_wy_c64_ = false;
     bool     use_wy_dv64_ = false; // dv=32 (10KB, 128-TG) won A/B by -18ms@4K / -71ms@16K!
     bool     use_moe_fused_up_ = false; // QWEN36_MOE_FUSED_UP=1 A/B candidate
@@ -196,6 +196,7 @@ public:
     MMPipeline* p_gemm_mlx4_m128_sb8 = nullptr;
     MMPipeline* p_gemm_mlx4_m128_bk128_1b = nullptr;
     MMPipeline* p_gemm_mlx4_m128_bk128_db = nullptr;
+    MMPipeline* p_gemm_mlx4_m128_bk128_lds136 = nullptr;
     MMPipeline* p_gemm_mlx4_m128n128_8sg = nullptr;
     MMPipeline* p_gemm_mlx4_bn32_m8  = nullptr;
     MMPipeline* p_gemm_mlx4_bn32_m16 = nullptr;
@@ -369,7 +370,7 @@ public:
         auto dp = [&](MMPipeline*& p) { if (p) { mm_pipeline_destroy(p); p = nullptr; } };
         dp(p_first_touch); dp(p_embed_mlx4); dp(p_rms_norm);
         dp(p_gemv_mlx4); dp(p_gemv_mlx4_2r); dp(p_gemv_mlx4_b1); dp(p_gemv_mlx8);
-        dp(p_gemm_mlx4_m8); dp(p_gemm_mlx4_m32); dp(p_gemm_mlx4_m64); dp(p_gemm_mlx4_m128); dp(p_gemm_mlx4_m128_8sg); dp(p_gemm_mlx4_m128_sb8); dp(p_gemm_mlx4_m128_bk128_1b); dp(p_gemm_mlx4_m128_bk128_db); dp(p_gemm_mlx4_m128n128_8sg);
+        dp(p_gemm_mlx4_m8); dp(p_gemm_mlx4_m32); dp(p_gemm_mlx4_m64); dp(p_gemm_mlx4_m128); dp(p_gemm_mlx4_m128_8sg); dp(p_gemm_mlx4_m128_sb8); dp(p_gemm_mlx4_m128_bk128_1b); dp(p_gemm_mlx4_m128_bk128_db); dp(p_gemm_mlx4_m128_bk128_lds136); dp(p_gemm_mlx4_m128n128_8sg);
         dp(p_gemm_mlx4_bn32_m8); dp(p_gemm_mlx4_bn32_m16); dp(p_gemm_mlx4_bn32_m32); dp(p_gemm_mlx4_bn32_m64);
         dp(p_gemm_mlx4_sk_m8); dp(p_gemm_mlx4_sk_m16); dp(p_gemm_mlx4_sk_m32); dp(p_gemm_mlx4_sk_m64); dp(p_gemm_mlx4_sk_m128); dp(p_splitk_reduce);
         dp(p_gemm_mlx8_m32); dp(p_gemm_mlx8_m128); dp(p_gemm_mlx8_sk_m8); dp(p_gemm_mlx8_sk_m16); dp(p_gemm_mlx8_sk_m32); dp(p_gemm_mlx8_sk_m64); dp(p_gemm_mlx8_sk_m128);
@@ -419,7 +420,7 @@ public:
         } else {
             max_slots_ = (mem_bytes >= (96ull << 30)) ? 32u : 4u;
         }
-        max_verify_b_ = std::min<uint32_t>(MAX_VERIFY_B_CAP, std::max<uint32_t>(32u, max_slots_ * 6u));
+        max_verify_b_ = std::min<uint32_t>(MAX_VERIFY_B_CAP, std::max<uint32_t>(64u, max_slots_ * 6u));
         max_df_b_     = max_slots_ * Qwen36Config::DF_BLOCK;
         df_k_max_     = max_verify_b_;
         if (const char* e = std::getenv("QWEN36_MOE_DEDUP_MAX")) moe_dedup_max_ = (uint32_t)std::atoi(e);
@@ -496,6 +497,7 @@ public:
         p_gemm_mlx4_m128_sb8 = mk("gemm_mlx4_nax_m128_sb8");
         p_gemm_mlx4_m128_bk128_1b = mk("gemm_mlx4_nax_m128_bk128_1b");
         p_gemm_mlx4_m128_bk128_db = mk("gemm_mlx4_nax_m128_bk128_db");
+        p_gemm_mlx4_m128_bk128_lds136 = mk("gemm_mlx4_nax_m128_bk128_lds136");
         p_gemm_mlx4_m128n128_8sg = mk("gemm_mlx4_nax_m128n128_8sg");
         p_gemm_mlx4_bn32_m8  = mk("gemm_mlx4_nax_bn32_m8");
         p_gemm_mlx4_bn32_m16 = mk("gemm_mlx4_nax_bn32_m16");
@@ -520,8 +522,8 @@ public:
         p_gdn_gb          = mk("gdn_precompute_gb");
         p_gdn_rec         = mk("gdn_recurrence_f32");
         p_gdn_rec_4dv     = mk("gdn_recurrence_f32_4dv");
-        p_gdn_wy_s1       = mk("gdn_wy_stage1_c32");
-        p_gdn_wy_s2       = mk("gdn_wy_stage2_c32");
+        p_gdn_wy_s1       = mk("gdn_wy_stage1_c32_r10");
+        p_gdn_wy_s2       = mk("gdn_wy_stage2_c32_r10");
         p_gdn_wy_s2_dv64  = mk("gdn_wy_stage2_c32_dv64");
         p_gdn_wy_s1_c64   = mk("gdn_wy_stage1_c64");
         p_gdn_wy_s2_c64   = mk("gdn_wy_stage2_c64");
@@ -546,11 +548,11 @@ public:
         p_moe_comb_sh     = mk("moe_combine_shared_mlx4");
         p_moe_pf_sort     = mk("moe_pf_sort");
         p_moe_pf_gather   = mk("moe_pf_gather_x");
-        p_moe_pf_up_nax   = mk("moe_pf_up_nax_mlx4");
-        p_moe_pf_up_small = mk("moe_pf_up_nax_mlx4_small");
+        p_moe_pf_up_nax   = mk("moe_pf_up_nax_lds136");
+        p_moe_pf_up_small = mk("moe_pf_up_nax_lds136");
         p_moe_pf_swiglu   = mk("moe_pf_swiglu_bf16");
-        p_moe_pf_dn_nax   = mk("moe_pf_dn_nax_mlx4");
-        p_moe_pf_dn_small = mk("moe_pf_dn_nax_mlx4_small");
+        p_moe_pf_dn_nax   = mk("moe_pf_dn_nax_lds136");
+        p_moe_pf_dn_small = mk("moe_pf_dn_nax_lds136");
         p_moe_pf_combine  = mk("moe_pf_combine_res");
         p_mtp_norm_cat    = mk("mtp_norm_concat_mlx4");
         p_argmax_s1       = mk("argmax_f32_stage1");
@@ -1062,7 +1064,10 @@ public:
             mm_enc_set_pipeline(ctx_, p_gemm_mlx8_m32);
             mm_enc_dispatch_tg(ctx_, (L.N + 63u) >> 6, (M + 31u) >> 5, 1, 128, 1, 1);
         } else if (M >= 96u && (((L.N + 63u) >> 6) * ((M + 127u) >> 7) >= 80u)) {
-            if (m128_mode_ == 5) {
+            if (m128_mode_ == 6 && (L.K % 128u == 0u) && p_gemm_mlx4_m128_bk128_lds136) {
+                mm_enc_set_pipeline(ctx_, p_gemm_mlx4_m128_bk128_lds136);
+                mm_enc_dispatch_tg(ctx_, (L.N + 63u) >> 6, (M + 127u) >> 7, 1, 256, 1, 1);
+            } else if (m128_mode_ == 5) {
                 mm_enc_set_pipeline(ctx_, p_gemm_mlx4_m128_sb8);
                 mm_enc_dispatch_tg(ctx_, (L.N + 63u) >> 6, (M + 127u) >> 7, 1, 256, 1, 1);
             } else if (m128_mode_ == 4 && (L.K % 128u == 0u)) {
@@ -3310,11 +3315,11 @@ public:
         // 0. Zero-Cost Escalating 8-Gram Prompt-Lookup Hybrid (strictly greedy T=0, 100% bit-exact AR parity!)
         if (sm.ngram_cooldown > 0u) --sm.ngram_cooldown;
         if (use_ngram_ && sm.ngram_cooldown == 0u && sm.sp.temperature <= 1e-5f && rem_tokens > 8 && max_emit_cap >= 16) {
-            uint32_t target_k = (sm.ngram_streak >= 1u && max_emit_cap >= 32) ? 31u : 15u;
+            uint32_t target_k = (sm.ngram_streak >= 2u && max_emit_cap >= 64 && max_verify_b_ >= 64u) ? 63u : ((sm.ngram_streak >= 1u && max_emit_cap >= 32) ? 31u : 15u);
             uint32_t max_k = std::min<uint32_t>(target_k, std::min<uint32_t>((uint32_t)rem_tokens - 1u, (uint32_t)max_emit_cap - 1u));
             max_k = std::min<uint32_t>(max_k, max_verify_b_ - 1u);
             if (sm.pos + max_k + 3u < max_ctx_ && max_k >= 8u) {
-                int32_t ng_toks[32];
+                int32_t ng_toks[64];
                 ng_toks[0] = sm.last_tok;
                 uint32_t nk = lookup_ngram_8(sm.token_hist, max_k, ng_toks + 1u);
                 if (nk >= 8u) {

@@ -262,7 +262,7 @@ public:
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[32] = {};
+    int32_t toks[64] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -610,9 +610,9 @@ public:
                 uint32_t sid = it->first;
                 ActiveSlot& sl = it->second;
                 int rem = sl.req->max_tokens - (int)sl.gen_tokens;
-                int32_t out_buf[32];
+                int32_t out_buf[64];
                 int32_t n_em = 0;
-                int rc = eng->step_c1(sid, rem, out_buf, &n_em, 32);
+                int rc = eng->step_c1(sid, rem, out_buf, &n_em, 64);
                 sync_stats();
                 if (rc != 0 || n_em <= 0 || handle_tokens(sl, out_buf, n_em)) {
                     release_slot_id(sid);

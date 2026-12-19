@@ -13,6 +13,9 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "arena.hpp"
 #include "metal_bridge.h"
@@ -182,6 +185,45 @@ static inline void quantize_bf16_to_q4(const uint16_t* src, uint8_t* dst_w, uint
         const uint16_t* sr = src + (size_t)r * K;
         uint8_t* dw = dst_w + (size_t)r * kb;
         uint16_t* ds = dst_s + (size_t)r * kg;
+#if defined(__aarch64__)
+        const int32x4_t vmin = vdupq_n_s32(-8);
+        const int32x4_t vmax = vdupq_n_s32(7);
+        const int32x4_t v8   = vdupq_n_s32(8);
+        for (uint32_t g = 0; g < kg; ++g) {
+            const uint16_t* sg = sr + g * 32u;
+            float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(sg +  0), 16));
+            float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(sg +  4), 16));
+            float32x4_t f2 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(sg +  8), 16));
+            float32x4_t f3 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(sg + 12), 16));
+            float32x4_t f4 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(sg + 16), 16));
+            float32x4_t f5 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(sg + 20), 16));
+            float32x4_t f6 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(sg + 24), 16));
+            float32x4_t f7 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(sg + 28), 16));
+            float32x4_t m01 = vmaxq_f32(vabsq_f32(f0), vabsq_f32(f1));
+            float32x4_t m23 = vmaxq_f32(vabsq_f32(f2), vabsq_f32(f3));
+            float32x4_t m45 = vmaxq_f32(vabsq_f32(f4), vabsq_f32(f5));
+            float32x4_t m67 = vmaxq_f32(vabsq_f32(f6), vabsq_f32(f7));
+            float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m01, m23), vmaxq_f32(m45, m67)));
+            float sc = (amax > 1e-8f) ? (amax / 7.0f) : 0.0f;
+            float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            ds[g] = f32_to_fp16_bits(sc);
+            float32x4_t vinv = vdupq_n_f32(inv);
+            auto pack4 = [&](float32x4_t vlo, float32x4_t vhi, uint8_t* out4) {
+                int32x4_t ql = vaddq_s32(vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vlo, vinv)), vmin), vmax), v8);
+                int32x4_t qh = vaddq_s32(vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vhi, vinv)), vmin), vmax), v8);
+                uint32x4_t pk = vorrq_u32(vreinterpretq_u32_s32(ql), vshlq_n_u32(vreinterpretq_u32_s32(qh), 4));
+                out4[0] = (uint8_t)vgetq_lane_u32(pk, 0);
+                out4[1] = (uint8_t)vgetq_lane_u32(pk, 1);
+                out4[2] = (uint8_t)vgetq_lane_u32(pk, 2);
+                out4[3] = (uint8_t)vgetq_lane_u32(pk, 3);
+            };
+            uint8_t* out = dw + g * 16u;
+            pack4(f0, f4, out +  0);
+            pack4(f1, f5, out +  4);
+            pack4(f2, f6, out +  8);
+            pack4(f3, f7, out + 12);
+        }
+#else
         for (uint32_t g = 0; g < kg; ++g) {
             float vals[32];
             float amax = 0.0f;
@@ -204,6 +246,7 @@ static inline void quantize_bf16_to_q4(const uint16_t* src, uint8_t* dst_w, uint
                 out[j] = (uint8_t)((qlo + 8) | ((qhi + 8) << 4));
             }
         }
+#endif
     }
 }
 
