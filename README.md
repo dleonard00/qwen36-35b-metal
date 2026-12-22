@@ -1,5 +1,7 @@
 # qwen36-35b-metal
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A custom C++20 and Apple Metal 4.1 inference engine and native HTTP server for **[`ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit`](https://huggingface.co/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit)**, built and optimized specifically for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**.
 
 Qwen3.6-35B-A3B is a 40-layer hybrid linear-attention and full-attention Mixture-of-Experts model (256 experts, 3 billion active parameters per token, ~18.5 GB in Apple's 4-bit **MLX** quantized format). Paired with **[`incoai/Qwen3.6-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen3.6-35B-A3B-DFlash2)** (**DFlash2**, a lightweight companion draft model that proposes blocks of upcoming tokens for parallel verification), this engine pushes single-user speed past **518 tokens/s** (peak **621 tokens/s**), verbatim code edits past **1,600 tokens/s**, 4K prompt reading past **13,160 tokens/s**, and 32 simultaneous users past **2,099 tokens/s**—all 100% mathematically lossless.
@@ -118,4 +120,4 @@ curl -s http://127.0.0.1:8115/v1/messages \
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) ([the-shop/mitnc](https://github.com/the-shop/mitnc)). Model weights remain subject to their respective upstream licenses.
