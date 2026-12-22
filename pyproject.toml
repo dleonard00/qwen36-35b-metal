@@ -3,6 +3,8 @@ name = "qwen36-35b-metal"
 version = "1.0.0"
 description = "Bare-metal Metal 4.1 + NAX inference engine & HTTP server for Qwen3.6-35B-A3B-4bit"
 requires-python = ">=3.12"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn>=0.34.0",
