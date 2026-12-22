@@ -853,6 +853,402 @@ static std::string make_models_json(ServerCtx* sc) {
     return std::string(buf);
 }
 
+// ============================================================================
+// Qwen-XML & JSON <tool_call> Parser -> OpenAI structured tool_calls
+// ============================================================================
+struct ParsedToolCall {
+    std::string name;
+    std::string arguments_json;
+};
+
+static std::string tc_trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+static std::string tc_strip_edge_newline(const std::string& s) {
+    size_t a = 0, b = s.size();
+    if (a + 1 < b && s[a] == '\r' && s[a + 1] == '\n') a += 2;
+    else if (a < b && s[a] == '\n') a += 1;
+    if (b >= a + 2 && s[b - 2] == '\r' && s[b - 1] == '\n') b -= 2;
+    else if (b > a && s[b - 1] == '\n') b -= 1;
+    return s.substr(a, b - a);
+}
+
+static void tc_skip_ws(const std::string& s, size_t& p) {
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) ++p;
+}
+
+static bool tc_parse_json_string(const std::string& s, size_t& p, std::string& out) {
+    if (p >= s.size() || s[p] != '"') return false;
+    ++p;
+    out.clear();
+    while (p < s.size()) {
+        char c = s[p++];
+        if (c == '"') return true;
+        if (c == '\\') {
+            if (p >= s.size()) return false;
+            char e = s[p++];
+            switch (e) {
+                case '"':  out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    if (p + 4 > s.size()) return false;
+                    unsigned cp = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        char h = s[p++];
+                        cp <<= 4;
+                        if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+                        else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+                        else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+                        else return false;
+                    }
+                    if (cp < 0x80u) {
+                        out.push_back((char)cp);
+                    } else if (cp < 0x800u) {
+                        out.push_back((char)(0xC0u | (cp >> 6)));
+                        out.push_back((char)(0x80u | (cp & 0x3Fu)));
+                    } else {
+                        out.push_back((char)(0xE0u | (cp >> 12)));
+                        out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+                        out.push_back((char)(0x80u | (cp & 0x3Fu)));
+                    }
+                    break;
+                }
+                default: return false;
+            }
+        } else {
+            if ((unsigned char)c < 0x20u) return false;
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+static bool tc_validate_json_value(const std::string& s, size_t& p, int depth) {
+    if (depth > 64) return false;
+    tc_skip_ws(s, p);
+    if (p >= s.size()) return false;
+    char c = s[p];
+    if (c == '"') { std::string tmp; return tc_parse_json_string(s, p, tmp); }
+    if (c == '{') {
+        ++p; tc_skip_ws(s, p);
+        if (p < s.size() && s[p] == '}') { ++p; return true; }
+        while (true) {
+            tc_skip_ws(s, p);
+            std::string k;
+            if (!tc_parse_json_string(s, p, k)) return false;
+            tc_skip_ws(s, p);
+            if (p >= s.size() || s[p] != ':') return false;
+            ++p;
+            if (!tc_validate_json_value(s, p, depth + 1)) return false;
+            tc_skip_ws(s, p);
+            if (p >= s.size()) return false;
+            if (s[p] == '}') { ++p; return true; }
+            if (s[p] != ',') return false;
+            ++p;
+        }
+    }
+    if (c == '[') {
+        ++p; tc_skip_ws(s, p);
+        if (p < s.size() && s[p] == ']') { ++p; return true; }
+        while (true) {
+            if (!tc_validate_json_value(s, p, depth + 1)) return false;
+            tc_skip_ws(s, p);
+            if (p >= s.size()) return false;
+            if (s[p] == ']') { ++p; return true; }
+            if (s[p] != ',') return false;
+            ++p;
+        }
+    }
+    if (s.compare(p, 4, "true") == 0)  { p += 4; return true; }
+    if (s.compare(p, 5, "false") == 0) { p += 5; return true; }
+    if (s.compare(p, 4, "null") == 0)  { p += 4; return true; }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        if (s[p] == '-') ++p;
+        if (p >= s.size()) return false;
+        if (s[p] == '0') ++p;
+        else if (s[p] >= '1' && s[p] <= '9') { while (p < s.size() && s[p] >= '0' && s[p] <= '9') ++p; }
+        else return false;
+        if (p < s.size() && s[p] == '.') {
+            ++p;
+            if (p >= s.size() || s[p] < '0' || s[p] > '9') return false;
+            while (p < s.size() && s[p] >= '0' && s[p] <= '9') ++p;
+        }
+        if (p < s.size() && (s[p] == 'e' || s[p] == 'E')) {
+            ++p;
+            if (p < s.size() && (s[p] == '+' || s[p] == '-')) ++p;
+            if (p >= s.size() || s[p] < '0' || s[p] > '9') return false;
+            while (p < s.size() && s[p] >= '0' && s[p] <= '9') ++p;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool tc_is_valid_json(const std::string& s) {
+    size_t p = 0;
+    if (!tc_validate_json_value(s, p, 0)) return false;
+    tc_skip_ws(s, p);
+    return p == s.size();
+}
+
+static std::string tc_encode_param_value(const std::string& raw) {
+    if (!raw.empty()) {
+        std::string trimmed = tc_trim(raw);
+        if (!trimmed.empty() && trimmed[0] != '"' && tc_is_valid_json(trimmed)) return trimmed;
+    }
+    return "\"" + json_escape(raw) + "\"";
+}
+
+static bool tc_parse_function_xml(const std::string& body, bool allow_unclosed, ParsedToolCall& out) {
+    size_t fpos = body.find("<function=");
+    if (fpos == std::string::npos) return false;
+    size_t fgt = body.find('>', fpos + 10);
+    if (fgt == std::string::npos) return false;
+    std::string fname = tc_trim(body.substr(fpos + 10, fgt - (fpos + 10)));
+    if (fname.empty()) return false;
+    size_t fend = body.find("</function>", fgt + 1);
+    if (fend == std::string::npos) {
+        if (!allow_unclosed) return false;
+        fend = body.size();
+    }
+    std::string inner = body.substr(fgt + 1, fend - (fgt + 1));
+    std::string args = "{";
+    bool first = true;
+    size_t pos = 0;
+    while (pos < inner.size()) {
+        size_t ppos = inner.find("<parameter=", pos);
+        if (ppos == std::string::npos) break;
+        size_t pgt = inner.find('>', ppos + 11);
+        if (pgt == std::string::npos) break;
+        std::string key = tc_trim(inner.substr(ppos + 11, pgt - (ppos + 11)));
+        size_t pend = inner.find("</parameter>", pgt + 1);
+        size_t val_end = (pend != std::string::npos) ? pend : inner.size();
+        std::string raw_val = tc_strip_edge_newline(inner.substr(pgt + 1, val_end - (pgt + 1)));
+        if (!key.empty()) {
+            if (!first) args.push_back(',');
+            first = false;
+            args.push_back('"');
+            args.append(json_escape(key));
+            args.append("\":");
+            args.append(tc_encode_param_value(raw_val));
+        }
+        pos = (pend != std::string::npos) ? (pend + 12) : inner.size();
+    }
+    args.push_back('}');
+    out.name = std::move(fname);
+    out.arguments_json = std::move(args);
+    return true;
+}
+
+static bool tc_parse_json_call(const std::string& body, ParsedToolCall& out) {
+    std::string s = tc_trim(body);
+    if (s.empty() || s[0] != '{') return false;
+    size_t p = 1;
+    std::string name;
+    std::string args = "{}";
+    while (p < s.size()) {
+        tc_skip_ws(s, p);
+        if (p >= s.size() || s[p] == '}') break;
+        if (s[p] == ',') { ++p; continue; }
+        std::string key;
+        if (!tc_parse_json_string(s, p, key)) return false;
+        tc_skip_ws(s, p);
+        if (p >= s.size() || s[p] != ':') return false;
+        ++p;
+        tc_skip_ws(s, p);
+        size_t vstart = p;
+        if (!tc_validate_json_value(s, p, 0)) return false;
+        size_t vend = p;
+        if (key == "name") {
+            size_t sp = vstart;
+            tc_parse_json_string(s, sp, name);
+        } else if (key == "arguments" || key == "args") {
+            if (vstart < vend && s[vstart] == '{') {
+                args = s.substr(vstart, vend - vstart);
+            } else if (vstart < vend && s[vstart] == '"') {
+                size_t sp = vstart;
+                std::string unesc;
+                if (tc_parse_json_string(s, sp, unesc)) {
+                    std::string tr = tc_trim(unesc);
+                    if (!tr.empty() && tr[0] == '{' && tc_is_valid_json(tr)) args = std::move(tr);
+                }
+            }
+        }
+    }
+    if (name.empty()) return false;
+    out.name = std::move(name);
+    out.arguments_json = std::move(args);
+    return true;
+}
+
+static void extract_qwen_tool_calls(
+    const std::string& text,
+    std::string& clean_content,
+    std::vector<ParsedToolCall>& calls
+) {
+    calls.clear();
+    std::vector<std::pair<size_t, size_t>> spans;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t op = text.find("<tool_call>", pos);
+        if (op == std::string::npos) break;
+        size_t cl = text.find("</tool_call>", op + 11);
+        size_t body_end = (cl != std::string::npos) ? cl : text.size();
+        size_t span_end = (cl != std::string::npos) ? (cl + 12) : text.size();
+        std::string inner = text.substr(op + 11, body_end - (op + 11));
+        ParsedToolCall tc;
+        if (tc_parse_function_xml(inner, true, tc) || tc_parse_json_call(inner, tc)) {
+            calls.push_back(std::move(tc));
+            spans.emplace_back(op, span_end);
+            pos = span_end;
+        } else {
+            pos = op + 11;
+        }
+    }
+    std::string rem;
+    rem.reserve(text.size());
+    size_t cur = 0;
+    for (const auto& sp : spans) {
+        if (sp.first > cur) rem.append(text, cur, sp.first - cur);
+        cur = sp.second;
+    }
+    if (cur < text.size()) rem.append(text, cur, text.size() - cur);
+
+    std::vector<std::pair<size_t, size_t>> fspans;
+    pos = 0;
+    while (pos < rem.size()) {
+        size_t op = rem.find("<function=", pos);
+        if (op == std::string::npos) break;
+        size_t cl = rem.find("</function>", op + 10);
+        if (cl == std::string::npos) break;
+        size_t span_end = cl + 11;
+        std::string block = rem.substr(op, span_end - op);
+        ParsedToolCall tc;
+        if (tc_parse_function_xml(block, false, tc)) {
+            calls.push_back(std::move(tc));
+            fspans.emplace_back(op, span_end);
+            pos = span_end;
+        } else {
+            pos = op + 10;
+        }
+    }
+    if (calls.empty()) { clean_content = text; return; }
+    clean_content.clear();
+    clean_content.reserve(rem.size());
+    cur = 0;
+    for (const auto& sp : fspans) {
+        if (sp.first > cur) clean_content.append(rem, cur, sp.first - cur);
+        cur = sp.second;
+    }
+    if (cur < rem.size()) clean_content.append(rem, cur, rem.size() - cur);
+    size_t b = clean_content.size();
+    while (b > 0 && (clean_content[b - 1] == ' ' || clean_content[b - 1] == '\t' ||
+                     clean_content[b - 1] == '\r' || clean_content[b - 1] == '\n')) --b;
+    clean_content.resize(b);
+    bool all_ws = true;
+    for (char c : clean_content) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') { all_ws = false; break; }
+    }
+    if (all_ws) clean_content.clear();
+}
+
+static std::string format_tool_calls_json(const std::vector<ParsedToolCall>& calls, bool streaming) {
+    std::string out = "[";
+    for (size_t i = 0; i < calls.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out.push_back('{');
+        if (streaming) out.append("\"index\":").append(std::to_string(i)).append(",");
+        out.append("\"id\":\"call_").append(std::to_string(i))
+           .append("\",\"type\":\"function\",\"function\":{\"name\":\"")
+           .append(json_escape(calls[i].name)).append("\",\"arguments\":\"")
+           .append(json_escape(calls[i].arguments_json)).append("\"}}");
+    }
+    out.push_back(']');
+    return out;
+}
+
+struct ToolStreamFilter {
+    bool in_tool = false;
+    bool saw_non_ws = false;
+    std::string pending;
+    std::string tool_buf;
+
+    static size_t partial_tag_suffix(const std::string& s) {
+        static constexpr const char* TAGS[2] = {"<tool_call>", "<function="};
+        static constexpr size_t LENS[2] = {11, 10};
+        size_t best = 0;
+        for (int t = 0; t < 2; ++t) {
+            size_t max_k = s.size() < (LENS[t] - 1) ? s.size() : (LENS[t] - 1);
+            for (size_t k = max_k; k > best; --k) {
+                if (s.compare(s.size() - k, k, TAGS[t], k) == 0) { best = k; break; }
+            }
+        }
+        return best;
+    }
+
+    std::string push(const std::string& chunk) {
+        if (chunk.empty()) return {};
+        if (in_tool) { tool_buf.append(chunk); return {}; }
+        pending.append(chunk);
+        size_t p1 = pending.find("<tool_call>");
+        size_t p2 = pending.find("<function=");
+        size_t pos = p1 < p2 ? p1 : p2;
+        if (pos != std::string::npos) {
+            std::string pre = pending.substr(0, pos);
+            tool_buf.append(pending, pos, std::string::npos);
+            pending.clear();
+            in_tool = true;
+            if (!saw_non_ws) {
+                bool pre_all_ws = true;
+                for (char c : pre) {
+                    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') { pre_all_ws = false; break; }
+                }
+                if (pre_all_ws) return {};
+                saw_non_ws = true;
+            }
+            return pre;
+        }
+        if (!saw_non_ws) {
+            size_t first_non_ws = 0;
+            while (first_non_ws < pending.size() &&
+                   (pending[first_non_ws] == ' ' || pending[first_non_ws] == '\t' ||
+                    pending[first_non_ws] == '\r' || pending[first_non_ws] == '\n')) ++first_non_ws;
+            if (first_non_ws == pending.size()) return {};
+            size_t hold = partial_tag_suffix(pending);
+            if (pending.size() - hold <= first_non_ws) return {};
+            saw_non_ws = true;
+        }
+        size_t hold = partial_tag_suffix(pending);
+        size_t emit_len = pending.size() - hold;
+        if (emit_len == 0) return {};
+        std::string out = pending.substr(0, emit_len);
+        pending.erase(0, emit_len);
+        return out;
+    }
+
+    void finish(std::string& tail_content, std::vector<ParsedToolCall>& calls) {
+        tail_content.clear();
+        calls.clear();
+        if (!in_tool) {
+            tail_content = std::move(pending);
+            pending.clear();
+            return;
+        }
+        extract_qwen_tool_calls(tool_buf, tail_content, calls);
+        tool_buf.clear();
+    }
+};
+
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     NativeEngineWorker::TokGuard tguard(sc->worker);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
@@ -885,6 +1281,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     if (pp.stream) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         bool first_delta = true;
+        ToolStreamFilter tool_filter;
         StreamEvent ev;
         while (greq->pop_event(ev)) {
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
@@ -927,7 +1324,10 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
                     if (tid == TOK_THINK_OPEN) {
                         if (!in_think) {
                             std::string tail = detok.flush();
-                            if (!tail.empty()) cur_delta.append(tail);
+                            if (!tail.empty()) {
+                                std::string ft = tool_filter.push(tail);
+                                if (!ft.empty()) cur_delta.append(ft);
+                            }
                             flush_delta();
                             detok.clear();
                             in_think = true;
@@ -937,18 +1337,23 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
                     }
                     std::string d = detok.push_bytes(sc->detok->bytes_of(tid));
                     if (!d.empty()) {
-                        cur_delta.append(d);
-                        if (!in_think && !greq->stop_strings.empty()) {
-                            content_tail.append(d);
-                            if (content_tail.size() > 256) content_tail.erase(0, content_tail.size() - 256);
-                            for (const auto& st : greq->stop_strings) {
-                                if (content_tail.size() >= st.size() &&
-                                    content_tail.compare(content_tail.size() - st.size(), st.size(), st) == 0) {
-                                    greq->cancelled.store(true);
-                                    hit_stop = true;
-                                    break;
+                        if (in_think) {
+                            cur_delta.append(d);
+                        } else {
+                            if (!greq->stop_strings.empty()) {
+                                content_tail.append(d);
+                                if (content_tail.size() > 256) content_tail.erase(0, content_tail.size() - 256);
+                                for (const auto& st : greq->stop_strings) {
+                                    if (content_tail.size() >= st.size() &&
+                                        content_tail.compare(content_tail.size() - st.size(), st.size(), st) == 0) {
+                                        greq->cancelled.store(true);
+                                        hit_stop = true;
+                                        break;
+                                    }
                                 }
                             }
+                            std::string fd_out = tool_filter.push(d);
+                            if (!fd_out.empty()) cur_delta.append(fd_out);
                             if (hit_stop) break;
                         }
                     }
@@ -962,15 +1367,40 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
                 finish_reason = ev.finish_length ? "length" : "stop";
                 std::string tail = detok.flush();
                 if (!tail.empty()) {
-                    std::string f = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"" + esc_model +
-                        "\",\"choices\":[{\"index\":0,\"delta\":{\"" +
-                        std::string(in_think ? "reasoning_content" : "content") + "\":\"" + json_escape(tail) +
-                        "\"},\"finish_reason\":null}]}\n\n";
-                    if (!send_chunk(fd, f)) return false;
+                    std::string emit_t = in_think ? tail : tool_filter.push(tail);
+                    if (!emit_t.empty()) {
+                        std::string f = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                            std::to_string(created) + ",\"model\":\"" + esc_model +
+                            "\",\"choices\":[{\"index\":0,\"delta\":{";
+                        if (first_delta) { f.append("\"role\":\"assistant\","); first_delta = false; }
+                        f.append(in_think ? "\"reasoning_content\":\"" : "\"content\":\"")
+                         .append(json_escape(emit_t)).append("\"},\"finish_reason\":null}]}\n\n");
+                        if (!send_chunk(fd, f)) return false;
+                    }
                 }
                 break;
             }
+        }
+        std::string tail_content;
+        std::vector<ParsedToolCall> parsed_calls;
+        tool_filter.finish(tail_content, parsed_calls);
+        if (!tail_content.empty()) {
+            std::string f = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(created) + ",\"model\":\"" + esc_model +
+                "\",\"choices\":[{\"index\":0,\"delta\":{";
+            if (first_delta) { f.append("\"role\":\"assistant\","); first_delta = false; }
+            f.append("\"content\":\"").append(json_escape(tail_content)).append("\"},\"finish_reason\":null}]}\n\n");
+            if (!send_chunk(fd, f)) return false;
+        }
+        if (!parsed_calls.empty()) {
+            finish_reason = "tool_calls";
+            std::string tc_chunk = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(created) + ",\"model\":\"" + esc_model +
+                "\",\"choices\":[{\"index\":0,\"delta\":{";
+            if (first_delta) { tc_chunk.append("\"role\":\"assistant\","); first_delta = false; }
+            tc_chunk.append("\"tool_calls\":").append(format_tool_calls_json(parsed_calls, true))
+                    .append("},\"finish_reason\":null}]}\n\n");
+            if (!send_chunk(fd, tc_chunk)) return false;
         }
         char fin[512];
         snprintf(fin, sizeof(fin),
@@ -1025,14 +1455,21 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
             break;
         }
     }
+    std::string clean_content;
+    std::vector<ParsedToolCall> parsed_calls;
+    extract_qwen_tool_calls(content_acc, clean_content, parsed_calls);
+    if (!parsed_calls.empty()) finish_reason = "tool_calls";
     std::string body;
-    body.reserve(content_acc.size() + reasoning_acc.size() + 384);
+    body.reserve(clean_content.size() + reasoning_acc.size() + 512);
     body.append("{\"id\":\"").append(req_id).append("\",\"object\":\"chat.completion\",\"created\":")
         .append(std::to_string(created)).append(",\"model\":\"").append(esc_model)
         .append("\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
-        .append(json_escape(content_acc)).append("\"");
+        .append(json_escape(clean_content)).append("\"");
     if (!reasoning_acc.empty()) {
         body.append(",\"reasoning_content\":\"").append(json_escape(reasoning_acc)).append("\"");
+    }
+    if (!parsed_calls.empty()) {
+        body.append(",\"tool_calls\":").append(format_tool_calls_json(parsed_calls, false));
     }
     body.append("},\"finish_reason\":\"").append(finish_reason)
         .append("\"}],\"usage\":{\"prompt_tokens\":").append(std::to_string(pt))
