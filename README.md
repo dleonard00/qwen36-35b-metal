@@ -16,13 +16,22 @@ All measurements were verified on a single Apple M5 Ultra Mac Studio (512 GB uni
 | --- | ---: | ---: | --- |
 | **Single-User Speed (deterministic)** | 358.9 tokens/s (492.9 peak) | **518.6 tokens/s** median (**621.0** peak) | **+45% faster** |
 | **Single-User Speed (creative, temp 0.6)** | 411.5 tokens/s | **454.7 tokens/s** median (**580.6** peak) | **+10.5% faster** |
-| **Thinking Mode (step-by-step reasoning)** | — | **523.0 tokens/s** | 100% lossless reasoning |
-| **Code & File Editing (verbatim edits)** | 358.9 tokens/s | **1,603.9 tokens/s** decode (**1,203.6** end-to-end) | **4.5x faster** decode |
+| **Thinking Mode (step-by-step reasoning)** | 292.3 tokens/s (417.8 peak) | **523.0 tokens/s** | **1.79x faster** median (100% lossless) |
+| **Code & File Editing (verbatim edits)** | 544.7 decode / 168.1 e2e | **1,603.9 tokens/s** decode (**1,203.6** end-to-end) | **2.9x faster** decode (**7.2x** end-to-end) |
 | **4 Simultaneous Users** | 544.9 end-to-end / 702.0 combined | **754.3** end-to-end / **1,143.3 tokens/s** combined | **1.38x–1.63x faster** |
-| **16 Simultaneous Users** | — | **1,434.4** end-to-end / **2,218.8 tokens/s** combined | 100% exact parallel decode |
-| **32 Simultaneous Users** | 544.9 tokens/s (4 users) | **2,099.2** end-to-end / **2,973.5 tokens/s** combined | **3.9x faster** (8x more users) |
+| **16 Simultaneous Users** | 642.8 end-to-end / 828.0 combined | **1,434.4** end-to-end / **2,218.8 tokens/s** combined | **2.2x–2.7x faster** (100% exact parallel decode) |
+| **32 Simultaneous Users** | 832.4 end-to-end / 1,053.6 combined | **2,099.2** end-to-end / **2,973.5 tokens/s** combined | **2.5x–2.8x faster** (32/32 exact) |
 | **4K Prompt Reading (cold / exact repeat)** | 6,271.5 tokens/s | **13,164.9 tokens/s** / **1.7 ms** repeat | **2.1x faster** cold |
 | **16K Prompt Reading (cold / shared prefix)** | 10,470.7 tokens/s | **12,556.5 tokens/s** / **60.6 ms** warm | **+20% faster**, 3/3 needle pass |
+
+## Quality & Accuracy (gBench)
+
+Evaluated live over HTTP on the local `gBench` suite (Dec 2026):
+
+- **Tier 1 Golden Set:** **13/14** (1 `code_canonical` hit the 2048-token thinking cap; zero genuine failures)
+- **Tier 2 Evals (`--eval-limit 10`, 8/8 text suites):** **65.9%** raw overall | **65.9%** nuanced adjusted (+0.0)
+- **Standout Suites:** `gsm8k` **100.0%**, `seal_tools` **91.4%**, `multilingual_mmlu` **80.0%**, `mmlu_redux` **70.0%**, `amc_aime` **70.0%**
+- **API & Tool Calling:** Verified structured OpenAI `tool_calls` (streaming & non-streaming) and `role: "tool"` / chat-template round-trip handling.
 
 ## What This Engine Accomplishes
 
