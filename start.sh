@@ -5,6 +5,7 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
+if [[ -f "$DIR/.env" ]]; then set -a; source "$DIR/.env"; set +a; fi
 
 HOST="${HOST:-${QWEN36_HOST:-0.0.0.0}}"
 PORT="${PORT:-${QWEN36_PORT:-8115}}"
@@ -23,15 +24,17 @@ if [[ -n "${MODEL_DIR:-}" ]]; then
 elif [[ -n "${QWEN36_MODEL_DIR:-}" ]]; then
   MODEL_DIR="$QWEN36_MODEL_DIR"
 else
-  MODEL_DIR="$(detect_dir     "$HOME/apps/ai/models/mlx-serve/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit"     "$HOME/apps/ai/models/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit"     "/Users/Shared/ai/models/mlx-serve/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit"     "$HOME/models/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit")"
+  MODEL_DIR="$(detect_dir "$HOME/models/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit" "$HOME/models/mlx-serve/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit")"
 fi
 
 if [[ -n "${DRAFT_DIR:-}" ]]; then
   DFLASH_DIR="$DRAFT_DIR"
+elif [[ -n "${DFLASH_DIR:-}" ]]; then
+  DFLASH_DIR="$DFLASH_DIR"
 elif [[ -n "${QWEN36_DFLASH_DIR:-}" ]]; then
   DFLASH_DIR="$QWEN36_DFLASH_DIR"
 else
-  DFLASH_DIR="$(detect_dir     "$HOME/apps/ai/models/incoai/Qwen3.6-35B-A3B-DFlash2"     "/Users/Shared/ai/models/incoai/Qwen3.6-35B-A3B-DFlash2"     "$HOME/models/incoai/Qwen3.6-35B-A3B-DFlash2")"
+  DFLASH_DIR="$(detect_dir "$HOME/models/incoai/Qwen3.6-35B-A3B-DFlash2")"
   [[ -d "$DFLASH_DIR" ]] || DFLASH_DIR=""
 fi
 

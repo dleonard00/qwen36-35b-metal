@@ -1835,8 +1835,14 @@ int main(int argc, char** argv) {
     signal(SIGTERM, on_signal);
     setvbuf(stdout, nullptr, _IONBF, 0);
 
-    std::string model_dir  = getenv("MODEL_DIR")  ? getenv("MODEL_DIR")  : "/Users/Shared/ai/models/mlx-serve/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit";
-    std::string dflash_dir = getenv("DFLASH_DIR") ? getenv("DFLASH_DIR") : "/Users/Shared/ai/models/incoai/Qwen3.6-35B-A3B-DFlash2";
+    std::string home = getenv("HOME") ? getenv("HOME") : ".";
+    const char* env_model = getenv("MODEL_DIR");
+    if (!env_model || !env_model[0]) env_model = getenv("QWEN36_MODEL_DIR");
+    const char* env_dflash = getenv("DFLASH_DIR");
+    if (!env_dflash || !env_dflash[0]) env_dflash = getenv("DRAFT_DIR");
+    if (!env_dflash || !env_dflash[0]) env_dflash = getenv("QWEN36_DFLASH_DIR");
+    std::string model_dir  = (env_model && env_model[0])   ? std::string(env_model)  : (home + "/models/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit");
+    std::string dflash_dir = (env_dflash && env_dflash[0]) ? std::string(env_dflash) : (home + "/models/incoai/Qwen3.6-35B-A3B-DFlash2");
     std::string model_name = getenv("MODEL_NAME") ? getenv("MODEL_NAME") : "qwen3.6-35b-a3b";
     std::string host       = getenv("HOST")       ? getenv("HOST")       : "0.0.0.0";
     int port               = getenv("PORT")       ? atoi(getenv("PORT")) : 8115;
