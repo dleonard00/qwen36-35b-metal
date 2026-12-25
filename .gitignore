@@ -35,3 +35,6 @@ control0*.json
 .env
 .env.*
 .DS_Store
+mm_sidecar/.venv/
+mm_sidecar/**/__pycache__/
+*.baseline

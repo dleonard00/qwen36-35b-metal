@@ -29,6 +29,23 @@ int32_t qwen36_slot_prefill(
         cached_out, pf_ms_out, first_tok_out);
 }
 
+int32_t qwen36_slot_prefill_multimodal(
+    void* handle, int32_t slot,
+    const int32_t* input_ids, uint32_t n_toks,
+    const int32_t* mm_positions, const uint16_t* mm_embeds_bf16, uint32_t num_mm_tokens,
+    const int32_t* position_ids_3d, int32_t has_pos_3d, int32_t mrope_delta,
+    float temperature, int32_t top_k, float top_p, uint64_t seed,
+    double* pf_ms_out, int32_t* first_tok_out
+) {
+    if (!handle) return -1;
+    return static_cast<Qwen36Engine*>(handle)->slot_prefill_multimodal(
+        (uint32_t)slot, input_ids, n_toks,
+        mm_positions, mm_embeds_bf16, num_mm_tokens,
+        position_ids_3d, has_pos_3d != 0, mrope_delta,
+        temperature, top_k, top_p, seed,
+        pf_ms_out, first_tok_out);
+}
+
 void qwen36_slot_save_prefix(void* handle, int32_t slot) {
     if (handle) static_cast<Qwen36Engine*>(handle)->slot_save_prefix((uint32_t)slot);
 }

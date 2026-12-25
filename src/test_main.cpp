@@ -18,7 +18,7 @@ int main(int argc, char** argv) {
 
     auto t_start = std::chrono::steady_clock::now();
     Qwen36Engine eng;
-    if (!eng.init(model_dir, shader_path, draft_dir, 32768)) {
+    if (!eng.init(model_dir, shader_path, draft_dir, 262144)) {
         fprintf(stderr, "Engine init failed!\n");
         return 1;
     }

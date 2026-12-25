@@ -1,5 +1,5 @@
 CXX := clang++ -O3 -std=c++20 -arch arm64
-INCLUDES := -I native -I src
+INCLUDES := -I native -I src -I include
 LDFLAGS := -lpthread -framework Metal -framework Foundation -framework Accelerate
 
 all: build/qwen36-test build/libqwen36_metal.dylib build/qwen36-http
@@ -22,7 +22,7 @@ build/c_api.o: src/c_api.cpp src/engine.hpp src/weights.hpp src/arena.hpp src/sa
 build/libqwen36_metal.dylib: build/c_api.o build/metal_bridge.o
 	$(CXX) -shared $^ $(LDFLAGS) -o $@
 
-build/http_server.o: src/http_server.cpp src/engine.hpp src/bpe_detok.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
+build/http_server.o: src/http_server.cpp src/engine.hpp src/bpe_detok.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h include/mm_sidecar_client.hpp | build
 	$(CXX) $(INCLUDES) -c src/http_server.cpp -o $@
 
 build/qwen36-http: build/http_server.o build/metal_bridge.o

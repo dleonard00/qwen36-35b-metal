@@ -17,18 +17,51 @@ TURN_DELIM = "<|im_end|>\n"
 
 
 class ExactTurnTokenizerCache:
-    """Bit-exact LRU cache keyed on complete rendered strings and <|im_end|>\\n turn prefixes."""
+    """Bit-exact LRU cache keyed on complete rendered strings and <|im_end|>\\n turn prefixes.
+    Bounded by both entry count and total cached token count so 262K prompts never bloat RSS.
+    """
 
-    def __init__(self, tok, max_prefix=64, max_full=32):
+    def __init__(self, tok, max_prefix=64, max_full=32, max_total_tokens=2_000_000):
         self.tok = tok
         self.max_prefix = max_prefix
         self.max_full = max_full
+        self.max_total_tokens = max_total_tokens
         self.prefix_cache: OrderedDict[tuple[int, bytes], list[int]] = OrderedDict()
         self.full_cache: OrderedDict[tuple[int, bytes], list[int]] = OrderedDict()
+        self.prefix_tokens = 0
+        self.full_tokens = 0
 
     @staticmethod
     def _key(text: str) -> tuple[int, bytes]:
         return (len(text), hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest())
+
+    def _put_prefix(self, key: tuple[int, bytes], ids: list[int]) -> None:
+        if len(ids) > self.max_total_tokens // 2:
+            return
+        old = self.prefix_cache.pop(key, None)
+        if old is not None:
+            self.prefix_tokens -= len(old)
+        self.prefix_cache[key] = ids
+        self.prefix_tokens += len(ids)
+        while len(self.prefix_cache) > self.max_prefix or (
+            self.prefix_tokens + self.full_tokens > self.max_total_tokens and len(self.prefix_cache) > 1
+        ):
+            _, ev = self.prefix_cache.popitem(last=False)
+            self.prefix_tokens -= len(ev)
+
+    def _put_full(self, key: tuple[int, bytes], ids: list[int]) -> None:
+        if len(ids) > self.max_total_tokens // 2:
+            return
+        old = self.full_cache.pop(key, None)
+        if old is not None:
+            self.full_tokens -= len(old)
+        self.full_cache[key] = ids
+        self.full_tokens += len(ids)
+        while len(self.full_cache) > self.max_full or (
+            self.prefix_tokens + self.full_tokens > self.max_total_tokens and len(self.full_cache) > 1
+        ):
+            _, ev = self.full_cache.popitem(last=False)
+            self.full_tokens -= len(ev)
 
     def encode_exact(self, rendered: str) -> list[int]:
         if len(rendered) >= 512:
@@ -67,35 +100,29 @@ class ExactTurnTokenizerCache:
                     # Cache BOTH the shared-history boundary (cuts[1]) and the full-turn boundary (cuts[0])
                     p1 = rendered[:cuts[1]]
                     p1_ids = self.tok.encode(p1, add_special_tokens=False)
-                    self.prefix_cache[self._key(p1)] = p1_ids
+                    self._put_prefix(self._key(p1), p1_ids)
                     mid = rendered[cuts[1]:cuts[0]]
                     mid_ids = self.tok.encode(mid, add_special_tokens=False) if mid else []
                     p0_ids = p1_ids + mid_ids
-                    self.prefix_cache[self._key(rendered[:cuts[0]])] = p0_ids
+                    self._put_prefix(self._key(rendered[:cuts[0]]), p0_ids)
                     tail = rendered[cuts[0]:]
                     ids = p0_ids + (self.tok.encode(tail, add_special_tokens=False) if tail else [])
                 elif len(cuts) == 1:
                     p0 = rendered[:cuts[0]]
                     p0_ids = self.tok.encode(p0, add_special_tokens=False)
-                    self.prefix_cache[self._key(p0)] = p0_ids
+                    self._put_prefix(self._key(p0), p0_ids)
                     tail = rendered[cuts[0]:]
                     ids = p0_ids + (self.tok.encode(tail, add_special_tokens=False) if tail else [])
                 else:
                     ids = self.tok.encode(rendered, add_special_tokens=False)
-                while len(self.prefix_cache) > self.max_prefix:
-                    self.prefix_cache.popitem(last=False)
             elif hit_idx > 0 and cuts:
                 # Also cache the newer full-turn boundary for multi-turn continuation
                 split0 = cuts[0]
                 tail_len = len(self.tok.encode(rendered[split0:], add_special_tokens=False)) if split0 < len(rendered) else 0
                 p0_ids = ids[:len(ids) - tail_len] if tail_len > 0 else ids
-                self.prefix_cache[self._key(rendered[:split0])] = p0_ids
-                while len(self.prefix_cache) > self.max_prefix:
-                    self.prefix_cache.popitem(last=False)
+                self._put_prefix(self._key(rendered[:split0]), p0_ids)
 
-            self.full_cache[fk] = ids
-            if len(self.full_cache) > self.max_full:
-                self.full_cache.popitem(last=False)
+            self._put_full(fk, ids)
             return ids
         return self.tok.encode(rendered, add_special_tokens=False)
 

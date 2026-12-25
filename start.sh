@@ -9,7 +9,7 @@ if [[ -f "$DIR/.env" ]]; then set -a; source "$DIR/.env"; set +a; fi
 
 HOST="${HOST:-${QWEN36_HOST:-0.0.0.0}}"
 PORT="${PORT:-${QWEN36_PORT:-8115}}"
-MAX_CTX="${MAX_CTX:-${QWEN36_MAX_CTX:-32768}}"
+MAX_CTX="${MAX_CTX:-${QWEN36_MAX_CTX:-262144}}"
 SLOTS="${SLOTS:-${QWEN36_SLOTS:-0}}"
 MODEL_NAME="${MODEL_NAME:-${QWEN36_MODEL_NAME:-qwen3.6-35b-a3b}}"
 detect_dir() {
